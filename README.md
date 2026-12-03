@@ -17,7 +17,7 @@ A [Rex](https://www.superlogical.com/rex/docs) plugin that makes creating and sw
 ### With `lazy.rex`
 
 1. If you haven't set up [`lazy.rex`](https://github.com/kevinswiber/lazy.rex) yet, follow the [lazy.rex installation instructions](https://github.com/kevinswiber/lazy.rex#installation) to bootstrap it in `~/.config/rex/init.lua`.
-2. Add a plugin spec in `~/.config/rex/lua/plugins/session_names.lua`:
+2. Add a plugin spec in `~/.config/rex/plugins/session_names.lua`:
 
 ```lua
 return {
