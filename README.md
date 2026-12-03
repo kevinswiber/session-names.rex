@@ -16,7 +16,8 @@ A [Rex](https://www.superlogical.com/rex/docs) plugin that makes creating and sw
 
 ### With `lazy.rex`
 
-Add a spec in `~/.config/rex/lua/plugins/session_names.lua`:
+1. If you haven't set up [`lazy.rex`](https://github.com/kevinswiber/lazy.rex) yet, follow the [lazy.rex installation instructions](https://github.com/kevinswiber/lazy.rex#installation) to bootstrap it in `~/.config/rex/init.lua`.
+2. Add a plugin spec in `~/.config/rex/lua/plugins/session_names.lua`:
 
 ```lua
 return {
@@ -27,7 +28,8 @@ return {
 }
 ```
 
-Then run **Plugins: Sync** (or `rex do lazy_sync reload=true`).
+3. Reload your Rex config (`rex config reload`) and run **Plugins: Sync** from the command palette (or `rex do lazy_sync reload=true`).
+4. Wire up the [shell hook](#shell-hooks) for your shell so *Name It Later* and *Open Session at Launch* work automatically.
 
 ### Without a plugin manager
 
