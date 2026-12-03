@@ -38,10 +38,11 @@ end
 
 local sn = require("session_names")
 
--- 1. Default setup registers all 3 actions and binds cmd+n (verified with real Rex API)
+-- 1. Default setup registers all 4 actions and binds cmd+n (verified with real Rex API)
 sn.setup()
 forward_to_rex = false
 assert(registered_actions["new_named_session"], "new_named_session action missing")
+assert(registered_actions["name_new_session"], "name_new_session action missing")
 assert(registered_actions["autoname_session"], "autoname_session action missing")
 assert(registered_actions["launch_session_picker"], "launch_session_picker action missing")
 assert(registered_bindings["cmd+n"] == "new_named_session", "default cmd+n binding missing")
@@ -62,8 +63,8 @@ assert(sn.options.max_dirs == 1500, "re-setup should reset defaults")
 assert(#sn.options.dir_roots == 0, "re-setup should reset dir_roots to empty")
 assert(registered_bindings["cmd+n"] == "new_named_session", "default binding should return on reset")
 
--- 4. new_session creates & shows the session BEFORE prompting, and handles
---    naming, directory cd, cancellation, and Remote Control fallback cleanly.
+-- 4. new_session creates & selects the session immediately, then name_new_session
+--    waits for the app to attach and prompts over the new session window.
 do
   local saved = {
     call = rex.call,
@@ -80,6 +81,7 @@ do
   local fake_block = "block:" .. block_suffix
   local fake_session = "session:00000000-0000-7000-8000-000000000001"
   local fake_window = "window:00000000-0000-7000-8000-000000000002"
+  local fake_client = "client:00000000-0000-7000-8000-000000000099"
   local marker_path = tmpdir .. "/" .. block_suffix
 
   local function file_exists(path)
@@ -97,14 +99,33 @@ do
     local queued = {}
     local writes = {}
     local labels = {}
+    local spawned = nil
+    local list_calls = 0
 
     rex.layout = {
       block = function(spec) return spec end,
     }
     rex.exec = function(argv)
       if argv[1] == "/bin/mkdir" then return { ok = true, stdout = "" } end
+      if argv[1] == "/bin/sleep" then
+        events[#events + 1] = "sleep:" .. tostring(argv[2])
+        return { ok = true, stdout = "" }
+      end
+      if argv[1] == "/bin/test" then
+        if cfg.has_rex == false then return { ok = false, stdout = "" } end
+        return { ok = argv[3] == "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex", stdout = "" }
+      end
       if argv[1] == "/usr/bin/defaults" then return { ok = false, stdout = "" } end
-      if argv[1] == "/bin/sh" then return { ok = true, stdout = cfg.resolved_dir or "" } end
+      if argv[1] == "/bin/sh" then
+        if argv[2] == "-lc" then
+          return { ok = false, stdout = "" }
+        elseif argv[3] and argv[3]:find("name_new_session", 1, true) then
+          events[#events + 1] = "spawn:name_new_session"
+          spawned = { bin = argv[5], session = argv[6], block = argv[7], client = argv[8] }
+          return { ok = true, stdout = "" }
+        end
+        return { ok = true, stdout = cfg.resolved_dir or "" }
+      end
       return { ok = false, stdout = "" }
     end
     rex.call = function(method, args)
@@ -114,10 +135,23 @@ do
           session_id = fake_session,
           initial_windows = { { window_id = fake_window, block_ids = { fake_block } } },
         }
-      elseif method == "client.perform" then
-        if cfg.perform_ok == false then return nil, "remote control disabled" end
+      elseif method == "client.list" then
+        list_calls = list_calls + 1
+        local attached = list_calls >= (cfg.attach_on_poll or 1)
+        return {
+          clients = {
+            {
+              client_id = fake_client,
+              info = { kind = "app" },
+              connection_state = "connected",
+              session_ids = attached and { fake_session } or {},
+            },
+          },
+        }
+      elseif method == "session.attach" then
         return { ok = true }
       elseif method == "session.list" then
+        if cfg.session_closed then return { sessions = {} } end
         return { sessions = { { session_id = fake_session, label = "calm-otter" } } }
       elseif method == "session.set_label" then
         labels[#labels + 1] = args
@@ -149,26 +183,50 @@ do
       end,
     }
 
-    local res = sn.new_session(cfg.ctx or { client_id = "client:00000000-0000-7000-8000-000000000099", origin = "key" })
+    local res = sn.new_session(cfg.ctx or { client_id = fake_client, origin = "key" })
+    local pending_after_create = file_exists(marker_path)
+    local name_res = nil
+    if spawned and cfg.run_followup ~= false then
+      name_res = sn.name_new_session({}, {
+        session = spawned.session,
+        block = spawned.block,
+        client = spawned.client,
+      })
+    end
     local pending_after = file_exists(marker_path)
     os.remove(marker_path)
-    return { res = res, events = events, queued = queued, writes = writes, labels = labels, pending_after = pending_after }
+    return {
+      res = res,
+      name_res = name_res,
+      events = events,
+      queued = queued,
+      writes = writes,
+      labels = labels,
+      spawned = spawned,
+      pending_after_create = pending_after_create,
+      pending_after = pending_after,
+    }
   end
 
-  -- 4a. Session is created, marked pending, and shown BEFORE ui.pick; naming clears pending
+  -- 4a. new_session creates, marks pending, queues session.select, and returns BEFORE picking;
+  --     name_new_session then waits for app attachment before opening ui.pick.
   local pending_during_pick = false
   local r1 = run_case({
+    attach_on_poll = 2,
     pick_choice = { text = "api-work" },
     on_pick = function() pending_during_pick = file_exists(marker_path) end,
   })
   assert(r1.events[1] == "session.create", "expected session.create first, got " .. tostring(r1.events[1]))
-  assert(r1.events[2] == "client.perform", "expected client.perform second, got " .. tostring(r1.events[2]))
-  assert(r1.events[3] == "ui.pick", "expected ui.pick third, got " .. tostring(r1.events[3]))
+  assert(r1.events[2] == "client.queue:session.select", "expected queued session.select second, got " .. tostring(r1.events[2]))
+  assert(r1.events[3] == "spawn:name_new_session", "expected detached picker spawn third, got " .. tostring(r1.events[3]))
+  assert(r1.events[4] == "client.list", "expected wait poll before ui.pick, got " .. tostring(r1.events[4]))
+  assert(r1.pending_after_create, "pending marker should exist immediately after session creation")
+  assert(r1.spawned and r1.spawned.session == fake_session and r1.spawned.block == fake_block, "followup should get session & block IDs")
   assert(pending_during_pick, "pending marker should exist before ui.pick opens")
   assert(not r1.pending_after, "pending marker should be cleared after naming")
   assert(#r1.labels == 1 and r1.labels[1].label == "api-work", "session should be renamed to api-work")
   assert(#r1.writes == 0, "naming without a path should not write cd")
-  assert(#r1.queued == 0, "should not queue when client.perform succeeded")
+  assert(#r1.queued == 1 and r1.queued[1].action == "session.select", "session.select should be queued via rex.client.queue")
 
   -- 4b. Picking a directory clears pending, renames, and sends cd
   local r2 = run_case({
@@ -179,21 +237,22 @@ do
   assert(#r2.labels == 1 and r2.labels[1].label == "my-app", "session should be named after directory")
   assert(#r2.writes == 1 and r2.writes[1].args.data == "cd -- '/tmp/my-app'\r", "pane should cd to chosen dir")
 
-  -- 4c. Cancelling keeps the new session with pending marker intact
+  -- 4c. Cancelling (Esc) keeps the new session and clears pending so cd won't rename it
   local r3 = run_case({
     pick_choice = nil,
     pick_reason = "cancelled",
   })
-  assert(r3.res and r3.res.session_id == fake_session, "cancelled prompt should still return created session")
-  assert(r3.pending_after, "cancelled prompt should keep pending marker for first-cd autonaming")
+  assert(r3.name_res and r3.name_res.session_id == fake_session, "cancelled prompt should keep created session")
+  assert(not r3.pending_after, "cancelled prompt should clear pending marker so cd won't rename")
   assert(#r3.labels == 0, "cancelled prompt should not rename session")
 
-  -- 4d. When client.perform fails (Remote Control off), falls back to rex.client.queue
+  -- 4d. When rex CLI cannot be located, falls back to prompting inline
   local r4 = run_case({
-    perform_ok = false,
+    has_rex = false,
     pick_choice = "later",
   })
-  assert(#r4.queued == 1 and r4.queued[1].action == "session.select", "should fall back to rex.client.queue")
+  assert(r4.spawned == nil, "should not spawn when rex binary is unavailable")
+  assert(#r4.queued == 1 and r4.queued[1].action == "session.select", "should still queue session.select")
   assert(r4.pending_after, "Name It Later should keep pending marker")
 
   -- 4e. When lazy.manage.shell reports pending hooks, Name It Later warns and offers inline approval
@@ -234,6 +293,70 @@ do
   })
   assert(not r6.pending_after, "skipping auto-naming should clear pending marker")
   package.loaded["lazy.manage.shell"] = nil
+
+  -- 4g. If the session was closed before name_new_session opened, skip the picker
+  local r7 = run_case({
+    session_closed = true,
+    pick_choice = { text = "should-not-run" },
+  })
+  assert(r7.name_res == nil and #r7.labels == 0, "closed session should not prompt or rename")
+
+  -- 4h. Cancelling either launch picker (Open Session or Name This Session) skips auto-naming
+  local saved_launched = sn.launched
+  local now_ms = os.time() * 1000
+  local function uuidv7_from_ms(ms, tail)
+    local high = math.floor(ms / 65536)
+    local low = ms - high * 65536
+    return string.format("%08x-%04x-7000-8000-%s", high, low, tail)
+  end
+  local function run_launch_case(picks)
+    local launch_client_suffix = uuidv7_from_ms(now_ms - 1000, "000000000101")
+    local launch_session_suffix = uuidv7_from_ms(now_ms, "000000000102")
+    local launch_block_suffix = uuidv7_from_ms(now_ms, "000000000103")
+    local launch_client = "client:" .. launch_client_suffix
+    local launch_session = "session:" .. launch_session_suffix
+    local launch_block = "block:" .. launch_block_suffix
+    local launch_marker = tmpdir .. "/" .. launch_block_suffix
+    local launch_guard = tmpdir .. "/" .. launch_client_suffix
+    os.remove(launch_marker)
+    os.remove(launch_guard)
+    sn.pending = tmpdir
+    sn.launched = tmpdir
+    sn.setup({ zoxide = false, dir_roots = {}, launch_picker = true })
+
+    local idx = 0
+    rex.exec = function(argv)
+      if argv[1] == "/bin/mkdir" then return { ok = true, stdout = "" } end
+      return { ok = false, stdout = "" }
+    end
+    rex.call = function(method)
+      if method == "session.view" then
+        return { windows = { { layers = { { blocks = { { block_id = launch_block } } } } } } }
+      elseif method == "client.list" then
+        return { clients = { { client_id = launch_client, info = { kind = "app" }, connection_state = "connected" } } }
+      elseif method == "session.list" then
+        return { sessions = { { session_id = launch_session, label = "calm-otter" } } }
+      end
+      return { ok = true }
+    end
+    rex.ui = {
+      pick = function()
+        idx = idx + 1
+        local p = picks[idx] or { nil, "cancelled" }
+        return p[1], p[2]
+      end,
+    }
+    sn.launch({ session_id = launch_session }, { block = launch_block })
+    local has_pending = file_exists(launch_marker)
+    os.remove(launch_marker)
+    os.remove(launch_guard)
+    return has_pending
+  end
+
+  assert(not run_launch_case({ { nil, "cancelled" } }), "Esc on Open Session should not arm auto-naming")
+  assert(not run_launch_case({ { "new" }, { nil, "cancelled" } }), "Esc on Name This Session from launch should not arm auto-naming")
+  assert(run_launch_case({ { "new" }, { "later" } }), "Name It Later from launch should arm auto-naming")
+  sn.launched = saved_launched
 
   rex.call = saved.call
   rex.exec = saved.exec

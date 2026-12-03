@@ -52,7 +52,8 @@ end
 
 -- Rex IDs are UUIDv7, so the first 48 bits are the creation time in ms.
 local function created_ms(id)
-  local high, low = id and id:match(":(%x%x%x%x%x%x%x%x)%-(%x%x%x%x)")
+  if type(id) ~= "string" then return nil end
+  local high, low = id:match(":(%x%x%x%x%x%x%x%x)%-(%x%x%x%x)")
   if not high then return nil end
   return tonumber(high .. low, 16)
 end
@@ -125,6 +126,26 @@ local function find_zoxide()
     if found and found.ok then return path end
   end
   local found = rex.exec({ "/bin/sh", "-lc", "command -v zoxide" }, { timeout = 3 })
+  if found and found.ok and trim(found.stdout) ~= "" then return trim(found.stdout) end
+end
+
+-- rex CLI wherever it is installed; the server's PATH may not include it.
+-- Avoid /Applications/Rex.app/Contents/MacOS/rex: on case-insensitive macOS
+-- volumes that matches the GUI binary "Rex", not the CLI.
+local function find_rex()
+  for _, path in ipairs({
+    home .. "/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex",
+    "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex",
+    home .. "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex",
+    "/opt/homebrew/bin/rex",
+    "/usr/local/bin/rex",
+    home .. "/.local/bin/rex",
+    "/usr/bin/rex",
+  }) do
+    local found = rex.exec({ "/bin/test", "-x", path }, { timeout = 2 })
+    if found and found.ok then return path end
+  end
+  local found = rex.exec({ "/bin/sh", "-lc", "command -v rex" }, { timeout = 3 })
   if found and found.ok and trim(found.stdout) ~= "" then return trim(found.stdout) end
 end
 
@@ -307,18 +328,57 @@ local function app_clients()
 end
 
 -- Show a session in the app that asked, or in every connected app.
--- Perform immediately so the session is visible before any follow-up prompt,
--- falling back to rex.client.queue when Remote Control is disabled.
 local function show_session(ctx, session_id, window_id)
   local args = { session_id = session_id, window_id = window_id }
   if ctx and ctx.client_id and (ctx.origin == "palette" or ctx.origin == "key") then
-    local ok = rex.call("client.perform", { client_id = ctx.client_id, action = "session.select", args = args })
-    if not ok then rex.client.queue("session.select", args) end
+    rex.client.queue("session.select", args)
     return
   end
   for _, app in ipairs(app_clients()) do
     rex.call("client.perform", { client_id = app.client_id, action = "session.select", args = args })
   end
+end
+
+local function client_has_session(client, session_id)
+  for _, sid in ipairs(client.session_ids or {}) do
+    if sid == session_id then return true end
+  end
+  return false
+end
+
+-- Wait until the app client has attached to the new session, then give its
+-- window a short beat to render before popping the picker over it.
+local function wait_for_session_loaded(session_id, client_id)
+  local apps = app_clients()
+  if #apps == 0 then return false end
+  for _ = 1, 40 do
+    for _, app in ipairs(apps) do
+      if (not client_id or client_id == "" or app.client_id == client_id)
+        and client_has_session(app, session_id)
+      then
+        rex.exec({ "/bin/sleep", "0.2" }, { timeout = 2 })
+        return true
+      end
+    end
+    rex.exec({ "/bin/sleep", "0.05" }, { timeout = 2 })
+    apps = app_clients()
+    if #apps == 0 then return false end
+  end
+  return false
+end
+
+-- Launch the naming prompt in a detached CLI call so M.new_session can return
+-- immediately and let rex.client.queue("session.select") switch to the new
+-- session first (even when Remote Control is disabled).
+local function spawn_name_picker(session_id, block_id, client_id)
+  local rex_bin = find_rex()
+  if not rex_bin then return false end
+  local result = rex.exec({
+    "/bin/sh", "-c",
+    '("$1" --autostart=false do -s "$2" --timeout 10m name_new_session session="$2" block="$3" client="$4" >/dev/null 2>&1 </dev/null &)',
+    "sh", rex_bin, session_id, block_id or "", client_id or "",
+  }, { timeout = 2 })
+  return result ~= nil and result.ok == true
 end
 
 -- The app's Settings > Shell > Startup command, as an argv, or nil when unset.
@@ -337,6 +397,27 @@ local function startup_command()
   return { "/bin/sh", "-c", "exec " .. command }
 end
 
+local function session_exists(session_id)
+  for _, session in ipairs(call("session.list").sessions or {}) do
+    if session.session_id == session_id then return true end
+  end
+  return false
+end
+
+-- Prompt to name a newly created session once its window has loaded.
+function M.name_new_session(ctx, args)
+  local session_id = args and args.session
+  if not id_suffix(session_id, "session") then return end
+  local block_id = args.block and args.block ~= "" and args.block or nil
+  local client_id = args.client and args.client ~= "" and args.client or nil
+  wait_for_session_loaded(session_id, client_id)
+  if not session_exists(session_id) then return end
+  rex.call("session.attach", { session_id = session_id })
+  local target = ask_target("Name This Session") or { skip_autoname = true }
+  apply_target(session_id, block_id, target)
+  return { session_id = session_id, label = target.label, dir = target.dir }
+end
+
 function M.new_session(ctx)
   local command = startup_command()
   local options = command and { command = command } or nil
@@ -351,10 +432,17 @@ function M.new_session(ctx)
   local window = session.initial_windows and session.initial_windows[1] or {}
   local block_id = window.block_ids and window.block_ids[1]
   -- Mark pending before prompting so the new shell's first prompt skips the
-  -- launch picker, and cancelling keeps the session with first-cd autonaming.
+  -- launch picker; cancelling clears the marker so cd won't rename it.
   if block_id then mark_pending(block_id, session.session_id) end
   show_session(ctx, session.session_id, window.window_id)
-  local target = ask_target("Name This Session") or {}
+  if ctx and ctx.client_id and (ctx.origin == "palette" or ctx.origin == "key") then
+    if spawn_name_picker(session.session_id, block_id, ctx.client_id) then
+      return { session_id = session.session_id }
+    end
+  else
+    wait_for_session_loaded(session.session_id)
+  end
+  local target = ask_target("Name This Session") or { skip_autoname = true }
   apply_target(session.session_id, block_id, target)
   return { session_id = session.session_id, label = target.label, dir = target.dir }
 end
@@ -434,9 +522,9 @@ function M.launch(ctx, args)
     call("session.destroy", { session_id = session_id })
     return { session_id = choice }
   end
-  -- Cancelling keeps the new session; its first cd will name it.
-  local target = choice == "new" and ask_target("Name This Session") or {}
-  apply_target(session_id, block_id, target or {})
+  -- Cancelling either picker keeps the new session without arming first-cd naming.
+  local target = choice == "new" and ask_target("Name This Session") or nil
+  apply_target(session_id, block_id, target or { skip_autoname = true })
   return { session_id = session_id }
 end
 
@@ -450,6 +538,13 @@ function M.setup(options)
     category = "Session",
     keywords = "create session add name",
     run = M.new_session,
+  }
+  rex.action {
+    name = "name_new_session",
+    title = "Name New Session",
+    category = "Session",
+    args = { session = "string", block = "string", client = "string" },
+    run = M.name_new_session,
   }
   rex.action {
     name = "autoname_session",
