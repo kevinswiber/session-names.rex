@@ -2,7 +2,7 @@
 
 A [Rex](https://www.superlogical.com/rex/docs) plugin that makes creating and switching named sessions effortless:
 
-- **New Session… (`Cmd+N`)** — Prompt for a session name, type a path, or pick from your `zoxide` history and project directory roots (`~/src`).
+- **New Session… (`Cmd+N`)** — Prompt for a session name, type a path, or pick from your `zoxide` history and any configured project directory roots.
 - **Name It Later** — Leave the name empty (or pick *Name It Later*) to automatically name the session after the first directory its initial pane `cd`s into (ignoring `~`).
 - **Open Session at Launch** — When the Rex app opens and creates a fresh empty session, offer your existing sessions right away and close the empty session if you switch to another.
 
@@ -36,12 +36,12 @@ return {
 Clone the repository and call `setup()` from `~/.config/rex/init.lua`:
 
 ```lua
-package.path = os.getenv("HOME") .. "/src/session-names.rex/lua/?.lua;"
-  .. os.getenv("HOME") .. "/src/session-names.rex/lua/?/init.lua;"
+package.path = os.getenv("HOME") .. "/projects/session-names.rex/lua/?.lua;"
+  .. os.getenv("HOME") .. "/projects/session-names.rex/lua/?/init.lua;"
   .. package.path
 
 require("session_names").setup({
-  dir_roots = { "~/src" },
+  dir_roots = { "~/projects" },
 })
 ```
 
@@ -52,7 +52,7 @@ All options are optional; defaults are shown below:
 | Option | Default | Description |
 | --- | --- | --- |
 | `key` | `"cmd+n"` | Keybinding for **New Session…**. Set to `false` to bind nothing. |
-| `dir_roots` | `{ "~/src" }` | Directories whose immediate subfolders are offered in the picker. |
+| `dir_roots` | `{}` | Directories whose immediate subfolders are offered in the picker (e.g. `{ "~/projects", "~/work" }`). |
 | `zoxide` | `true` | Include `zoxide query --list` directories first (most used first). |
 | `max_dirs` | `1500` | Maximum number of directories to show (Rex allows up to 2,000 items). |
 | `launch_picker` | `true` | Offer existing sessions when the Rex app opens a fresh session. |
@@ -66,7 +66,7 @@ return {
     "kevinswiber/session-names.rex",
     opts = {
       key = "cmd+n",
-      dir_roots = { "~/src", "~/work" },
+      dir_roots = { "~/projects", "~/work" },
       zoxide = true,
       launch_picker = true,
     },

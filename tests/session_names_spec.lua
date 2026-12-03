@@ -47,6 +47,7 @@ assert(registered_actions["launch_session_picker"], "launch_session_picker actio
 assert(registered_bindings["cmd+n"] == "new_named_session", "default cmd+n binding missing")
 assert(sn.options.zoxide == true, "default zoxide should be true")
 assert(sn.options.max_dirs == 1500, "default max_dirs should be 1500")
+assert(type(sn.options.dir_roots) == "table" and #sn.options.dir_roots == 0, "default dir_roots should be empty")
 
 -- 2. Custom options override defaults and key = false skips binding
 registered_bindings = {}
@@ -58,6 +59,7 @@ assert(sn.options.dir_roots[1] == "~/code", "dir_roots override failed")
 -- 3. Reloading with empty opts resets defaults cleanly (and register alias works)
 sn.register({})
 assert(sn.options.max_dirs == 1500, "re-setup should reset defaults")
+assert(#sn.options.dir_roots == 0, "re-setup should reset dir_roots to empty")
 assert(registered_bindings["cmd+n"] == "new_named_session", "default binding should return on reset")
 
 io.stderr:write("PASS session-names.rex smoke tests (" .. _VERSION .. ")\n")

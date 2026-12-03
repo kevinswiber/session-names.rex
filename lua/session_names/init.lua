@@ -8,15 +8,28 @@ local M = {}
 
 local defaults = {
   key = "cmd+n",               -- key for New Session…; false to bind nothing
-  dir_roots = { "~/src" },     -- folders whose subfolders are offered as directories
+  dir_roots = {},              -- folders whose subfolders are offered as directories (e.g. { "~/projects" })
   zoxide = true,               -- also offer zoxide's directories, most used first
   max_dirs = 1500,             -- most directories to list (Rex allows 2,000 items)
   launch_picker = true,        -- offer existing sessions when the app opens
   launch_window_ms = 15000,    -- how soon after the app connects its session counts as the launch one
 }
 
-M.options = {}
-for k, v in pairs(defaults) do M.options[k] = v end
+local function copy_defaults()
+  local out = {}
+  for k, v in pairs(defaults) do
+    if type(v) == "table" then
+      local t = {}
+      for i = 1, #v do t[i] = v[i] end
+      out[k] = t
+    else
+      out[k] = v
+    end
+  end
+  return out
+end
+
+M.options = copy_defaults()
 
 local home = assert(os.getenv("HOME"))
 local state_home = os.getenv("XDG_STATE_HOME")
@@ -337,8 +350,7 @@ function M.launch(ctx, args)
 end
 
 function M.setup(options)
-  M.options = {}
-  for k, v in pairs(defaults) do M.options[k] = v end
+  M.options = copy_defaults()
   for key, value in pairs(options or {}) do M.options[key] = value end
   rex.action {
     name = "new_named_session",
