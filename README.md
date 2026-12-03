@@ -84,28 +84,30 @@ return {
 
 ## Shell Hooks
 
-The **Name It Later** (`cd`) and **Open Session at Launch** features use lightweight shell hooks. When installed with `lazy.rex`, the hooks live under `${XDG_DATA_HOME:-$HOME/.local/share}/rex/lazy/session-names.rex/shell/`.
+The **Name It Later** (`cd`) and **Open Session at Launch** features use lightweight shell hooks.
 
-### Zsh (`~/.zshrc`)
+### Managed via `lazy.rex` (recommended)
 
-```zsh
-source "${XDG_DATA_HOME:-$HOME/.local/share}/rex/lazy/session-names.rex/shell/zsh/rex-session-names.zsh"
-```
+Set `shell = true` in your spec (or approve the prompt during **Plugins: Sync** / **Plugins: Shell Hooks**), and add one static line once to your shell config:
 
-### Bash (`~/.bashrc`)
+- **Zsh** (`~/.zshrc`):
+  ```zsh
+  source "${XDG_DATA_HOME:-$HOME/.local/share}/rex/lazy/shell/init.zsh"
+  ```
+- **Bash** (`~/.bashrc`):
+  ```bash
+  source "${XDG_DATA_HOME:-$HOME/.local/share}/rex/lazy/shell/init.bash"
+  ```
+- **Fish** (`~/.config/fish/config.fish`):
+  ```fish
+  source "$HOME/.local/share/rex/lazy/shell/init.fish"
+  ```
 
-```bash
-source "${XDG_DATA_HOME:-$HOME/.local/share}/rex/lazy/session-names.rex/shell/bash/rex-session-names.bash"
-```
+### Direct sourcing (without `lazy.rex` shell loader)
 
-### Fish
-
-Copy or symlink `shell/fish/conf.d/rex-session-names.fish` into `~/.config/fish/conf.d/`:
-
-```fish
-ln -sf ~/.local/share/rex/lazy/session-names.rex/shell/fish/conf.d/rex-session-names.fish \
-  ~/.config/fish/conf.d/rex-session-names.fish
-```
+- **Zsh** (`~/.zshrc`): `source "${XDG_DATA_HOME:-$HOME/.local/share}/rex/lazy/session-names.rex/shell/zsh/rex-session-names.zsh"`
+- **Bash** (`~/.bashrc`): `source "${XDG_DATA_HOME:-$HOME/.local/share}/rex/lazy/session-names.rex/shell/bash/rex-session-names.bash"`
+- **Fish**: `ln -sf ~/.local/share/rex/lazy/session-names.rex/shell/fish/conf.d/rex-session-names.fish ~/.config/fish/conf.d/rex-session-names.fish`
 
 ## Testing
 
