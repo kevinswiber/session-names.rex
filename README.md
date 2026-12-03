@@ -2,8 +2,8 @@
 
 A [Rex](https://www.superlogical.com/rex/docs) plugin that makes creating and switching named sessions effortless:
 
-- **New Session… (`Cmd+N`)** — Prompt for a session name, type a path, or pick from your `zoxide` history and any configured project directory roots.
-- **Name It Later** — Leave the name empty (or pick *Name It Later*) to automatically name the session after the first directory its initial pane `cd`s into (ignoring `~`).
+- **New Session… (`Cmd+N`)** — Create a new session right away, then prompt for a session name, path, or directory from your `zoxide` history and any configured project directory roots.
+- **Name It Later** — Dismiss the prompt, leave it empty, or pick *Name It Later* to automatically name the session after the first directory its initial pane `cd`s into (ignoring `~`).
 - **Open Session at Launch** — When the Rex app opens and creates a fresh empty session, offer your existing sessions right away and close the empty session if you switch to another.
 
 ## Requirements

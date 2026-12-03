@@ -82,6 +82,11 @@ local function mark_pending(block_id, session_id)
   write_file(M.pending .. "/" .. suffix, session_id .. "\n")
 end
 
+local function clear_pending(block_id)
+  local suffix = id_suffix(block_id, "block")
+  if suffix then os.remove(M.pending .. "/" .. suffix) end
+end
+
 local function trim(text)
   return (text:gsub("^%s+", ""):gsub("%s+$", ""))
 end
@@ -164,12 +169,79 @@ local function resolve_dir(text)
   return trim(result.stdout)
 end
 
--- Ask for a name or a directory. Returns a table with label and/or dir,
--- {} to name the session after its first cd, or nil when cancelled.
-local function ask_target(title)
-  local items = {
-    { id = "later", title = "Name It Later", subtitle = "Use the first directory you cd into", icon = "clock" },
+-- Check whether lazy.rex is managing our shell hooks and whether they are active.
+-- Returns (active, state, lazy_shell_module). Falls back cleanly when used without lazy.rex.
+local function shell_hook_state()
+  local ok, lazy_shell = pcall(require, "lazy.manage.shell")
+  if not ok or type(lazy_shell) ~= "table" or type(lazy_shell.plugin_state) ~= "function" then
+    return true, "unknown", nil
+  end
+  local active, state = lazy_shell.plugin_state("session-names.rex")
+  if state == "none" then
+    return true, "unknown", nil
+  end
+  return active, state, lazy_shell
+end
+
+-- Ask the user whether to approve pending/changed shell hooks before creating a "Name It Later" session.
+local function maybe_approve_shell_hook(hook_state, lazy_shell)
+  if not lazy_shell or (hook_state ~= "pending" and hook_state ~= "changed") then
+    return {}
+  end
+  local verb = hook_state == "changed" and "updated & paused" or "not approved yet"
+  local decision, reason, detail = rex.ui.pick {
+    title = "Shell hook is " .. verb,
+    placeholder = "Name It Later uses a shell hook to detect your first cd",
+    items = {
+      {
+        id = "approve",
+        title = "Approve Shell Hooks & Continue",
+        subtitle = "Pin SHA-256 and enable in lazy.rex (takes effect in new shells)",
+        icon = "checkmark.shield",
+      },
+      {
+        id = "skip",
+        title = "Continue Without Auto-Naming",
+        subtitle = "Keep Rex's generated session name (shell hook stays disabled)",
+        icon = "arrow.right.circle",
+      },
+    },
   }
+  if decision == nil then
+    if reason == "cancelled" then return nil end
+    error("Could not prompt for shell hook approval: " .. (detail or reason or "no answer"), 0)
+  end
+  if decision == "approve" then
+    local ok, err = lazy_shell.approve("session-names.rex")
+    if not ok then error("Could not approve shell hooks: " .. tostring(err), 0) end
+    return {}
+  end
+  return { skip_autoname = true }
+end
+
+-- Ask for a name or a directory. Returns a table with label and/or dir,
+-- {} to name the session after its first cd, { skip_autoname = true } to keep
+-- Rex's default name without arming cd detection, or nil when cancelled.
+local function ask_target(title)
+  local hook_active, hook_state, lazy_shell = shell_hook_state()
+  local later_item = {
+    id = "later",
+    title = "Name It Later",
+    subtitle = "Use the first directory you cd into",
+    icon = "clock",
+  }
+  if not hook_active then
+    later_item.icon = "exclamationmark.triangle"
+    if hook_state == "pending" then
+      later_item.subtitle = "Shell hook not approved yet — select to approve"
+    elseif hook_state == "changed" then
+      later_item.subtitle = "Shell hook updated & paused — select to approve"
+    elseif hook_state == "disabled" then
+      later_item.subtitle = "Requires shell hook (currently disabled in config)"
+    end
+  end
+
+  local items = { later_item }
   for _, dir in ipairs(candidate_dirs()) do
     items[#items + 1] = { id = dir, title = dir:match("([^/]+)$"), subtitle = tilde(dir), icon = "folder" }
   end
@@ -183,9 +255,21 @@ local function ask_target(title)
     if reason == "cancelled" then return nil end
     error("Could not ask for a session name: " .. (detail or reason or "no answer"), 0)
   end
-  if choice == "later" then return {} end
+  if choice == "later" then
+    if not hook_active then
+      if hook_state == "disabled" then return { skip_autoname = true } end
+      return maybe_approve_shell_hook(hook_state, lazy_shell)
+    end
+    return {}
+  end
   local text = type(choice) == "table" and trim(choice.text) or choice
-  if text == "" then return {} end
+  if text == "" then
+    if not hook_active then
+      if hook_state == "disabled" then return { skip_autoname = true } end
+      return maybe_approve_shell_hook(hook_state, lazy_shell)
+    end
+    return {}
+  end
   if type(choice) == "table" and not looks_like_path(text) then return { label = text } end
   local dir = resolve_dir(text)
   return { dir = dir, label = dir == "/" and "root" or dir:match("([^/]+)$") }
@@ -198,7 +282,10 @@ end
 -- Name an existing session as asked; cd its pane when a directory was chosen.
 local function apply_target(session_id, block_id, target)
   if target.label then
+    if block_id then clear_pending(block_id) end
     call("session.set_label", { session_id = session_id, label = unique_label(target.label, session_id) })
+  elseif target.skip_autoname then
+    if block_id then clear_pending(block_id) end
   elseif block_id then
     mark_pending(block_id, session_id)
   end
@@ -220,10 +307,13 @@ local function app_clients()
 end
 
 -- Show a session in the app that asked, or in every connected app.
+-- Perform immediately so the session is visible before any follow-up prompt,
+-- falling back to rex.client.queue when Remote Control is disabled.
 local function show_session(ctx, session_id, window_id)
   local args = { session_id = session_id, window_id = window_id }
-  if ctx.client_id and (ctx.origin == "palette" or ctx.origin == "key") then
-    rex.client.queue("session.select", args)
+  if ctx and ctx.client_id and (ctx.origin == "palette" or ctx.origin == "key") then
+    local ok = rex.call("client.perform", { client_id = ctx.client_id, action = "session.select", args = args })
+    if not ok then rex.client.queue("session.select", args) end
     return
   end
   for _, app in ipairs(app_clients()) do
@@ -248,23 +338,24 @@ local function startup_command()
 end
 
 function M.new_session(ctx)
-  local target = ask_target("New Session")
-  if target == nil then return end
   local command = startup_command()
-  local options = { command = command, cwd = target.dir }
+  local options = command and { command = command } or nil
   local session = call("session.create", {
-    label = target.label and unique_label(target.label) or nil,
     initial_windows = {
       { layout = rex.layout.block {
         flavor = "com.superlogical.terminal.shell",
-        options = next(options) and options or nil,
+        options = options,
       } },
     },
   })
   local window = session.initial_windows and session.initial_windows[1] or {}
   local block_id = window.block_ids and window.block_ids[1]
-  if not target.label and block_id then mark_pending(block_id, session.session_id) end
+  -- Mark pending before prompting so the new shell's first prompt skips the
+  -- launch picker, and cancelling keeps the session with first-cd autonaming.
+  if block_id then mark_pending(block_id, session.session_id) end
   show_session(ctx, session.session_id, window.window_id)
+  local target = ask_target("Name This Session") or {}
+  apply_target(session.session_id, block_id, target)
   return { session_id = session.session_id, label = target.label, dir = target.dir }
 end
 
