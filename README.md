@@ -1,32 +1,120 @@
 # session-names.rex
 
-A [Rex](https://www.superlogical.com/rex/docs) plugin for [lazy.rex](../lazy.rex) that names new sessions interactively (or from the first directory you `cd` into) and offers existing sessions when the Rex app opens.
+A [Rex](https://www.superlogical.com/rex/docs) plugin that makes creating and switching named sessions effortless:
 
-## Installation with `lazy.rex`
+- **New Session… (`Cmd+N`)** — Prompt for a session name, type a path, or pick from your `zoxide` history and project directory roots (`~/src`).
+- **Name It Later** — Leave the name empty (or pick *Name It Later*) to automatically name the session after the first directory its initial pane `cd`s into (ignoring `~`).
+- **Open Session at Launch** — When the Rex app opens and creates a fresh empty session, offer your existing sessions right away and close the empty session if you switch to another.
 
-Add to `~/.config/rex/lua/plugins/session_names.lua`:
+## Requirements
+
+- [Rex](https://www.superlogical.com/rex/docs)
+- [lazy.rex](https://github.com/kevinswiber/lazy.rex) (or manual `require`/`dofile` in `init.lua`)
+- [`zoxide`](https://github.com/ajeetdsouza/zoxide) *(optional — offered first in the directory picker when installed)*
+
+## Installation
+
+### With `lazy.rex`
+
+Add a spec in `~/.config/rex/lua/plugins/session_names.lua`:
 
 ```lua
 return {
   {
-    "session-names.rex",
-    dev = true, -- or "<owner>/session-names.rex" once hosted on GitHub
+    "kevinswiber/session-names.rex",
+    opts = {},
+  },
+}
+```
+
+Then run **Plugins: Sync** (or `rex do lazy_sync reload=true`).
+
+### Without a plugin manager
+
+Clone the repository and call `setup()` from `~/.config/rex/init.lua`:
+
+```lua
+package.path = os.getenv("HOME") .. "/src/session-names.rex/lua/?.lua;"
+  .. os.getenv("HOME") .. "/src/session-names.rex/lua/?/init.lua;"
+  .. package.path
+
+require("session_names").setup({
+  dir_roots = { "~/src" },
+})
+```
+
+## Configuration
+
+All options are optional; defaults are shown below:
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `key` | `"cmd+n"` | Keybinding for **New Session…**. Set to `false` to bind nothing. |
+| `dir_roots` | `{ "~/src" }` | Directories whose immediate subfolders are offered in the picker. |
+| `zoxide` | `true` | Include `zoxide query --list` directories first (most used first). |
+| `max_dirs` | `1500` | Maximum number of directories to show (Rex allows up to 2,000 items). |
+| `launch_picker` | `true` | Offer existing sessions when the Rex app opens a fresh session. |
+| `launch_window_ms` | `15000` | Window (ms) after app connect during which a new session triggers the launch picker. |
+
+Example with custom options:
+
+```lua
+return {
+  {
+    "kevinswiber/session-names.rex",
     opts = {
-      key = "cmd+n",            -- false to disable keybinding
-      dir_roots = { "~/src" },  -- folders whose subfolders are offered
-      zoxide = true,            -- offer zoxide directories first
-      max_dirs = 1500,          -- max directories in picker
-      launch_picker = true,     -- offer existing sessions when app opens
-      launch_window_ms = 15000,
+      key = "cmd+n",
+      dir_roots = { "~/src", "~/work" },
+      zoxide = true,
+      launch_picker = true,
     },
   },
 }
 ```
 
+## Actions
+
+| Action | Palette Title | Default Key | Description |
+| --- | --- | --- | --- |
+| `new_named_session` | **New Session…** | `cmd+n` | Create a named or directory-backed session (or name on first `cd`). |
+| `autoname_session` | **Name Session from Directory** | — | Called by shell hooks on directory change. |
+| `launch_session_picker` | **Open Session at Launch** | — | Called by shell hooks on a new shell's first prompt. |
+
 ## Shell Hooks
 
-For automatic naming on first `cd` and the launch session picker, source the hook for your shell:
+The **Name It Later** (`cd`) and **Open Session at Launch** features use lightweight shell hooks. When installed with `lazy.rex`, the hooks live under `${XDG_DATA_HOME:-$HOME/.local/share}/rex/lazy/session-names.rex/shell/`.
 
-- **zsh** (`~/.zshrc`): `source <plugin-dir>/shell/zsh/rex-session-names.zsh`
-- **bash** (`~/.bashrc`): `source <plugin-dir>/shell/bash/rex-session-names.bash`
-- **fish**: copy or symlink `shell/fish/conf.d/rex-session-names.fish` into `~/.config/fish/conf.d/`
+### Zsh (`~/.zshrc`)
+
+```zsh
+source "${XDG_DATA_HOME:-$HOME/.local/share}/rex/lazy/session-names.rex/shell/zsh/rex-session-names.zsh"
+```
+
+### Bash (`~/.bashrc`)
+
+```bash
+source "${XDG_DATA_HOME:-$HOME/.local/share}/rex/lazy/session-names.rex/shell/bash/rex-session-names.bash"
+```
+
+### Fish
+
+Copy or symlink `shell/fish/conf.d/rex-session-names.fish` into `~/.config/fish/conf.d/`:
+
+```fish
+ln -sf ~/.local/share/rex/lazy/session-names.rex/shell/fish/conf.d/rex-session-names.fish \
+  ~/.config/fish/conf.d/rex-session-names.fish
+```
+
+## Testing
+
+```sh
+# Inside Rex's GopherLua 5.1 runtime
+rex config check tests/session_names_spec.lua
+
+# Standalone LuaJIT / Lua
+luajit tests/session_names_spec.lua
+```
+
+## License
+
+MIT License. See [LICENSE](LICENSE).
