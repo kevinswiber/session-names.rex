@@ -1,0 +1,371 @@
+-- Name new sessions, and offer existing sessions when the Rex app opens.
+--
+-- "New Session…" asks for a name, a path, or a directory from a list. An empty
+-- answer keeps the server's generated name until the first pane's shell changes
+-- directory, then the session takes that directory's name. The shell hooks
+-- report the first directory change and offer the launch picker.
+local M = {}
+
+local defaults = {
+  key = "cmd+n",               -- key for New Session…; false to bind nothing
+  dir_roots = { "~/src" },     -- folders whose subfolders are offered as directories
+  zoxide = true,               -- also offer zoxide's directories, most used first
+  max_dirs = 1500,             -- most directories to list (Rex allows 2,000 items)
+  launch_picker = true,        -- offer existing sessions when the app opens
+  launch_window_ms = 15000,    -- how soon after the app connects its session counts as the launch one
+}
+
+M.options = {}
+for k, v in pairs(defaults) do M.options[k] = v end
+
+local home = assert(os.getenv("HOME"))
+local state_home = os.getenv("XDG_STATE_HOME")
+if not state_home or state_home == "" then state_home = home .. "/.local/state" end
+-- One file per pane whose first directory change names its session.
+M.pending = state_home .. "/rex/session-autoname"
+-- One file per app connection that has already been offered the picker.
+M.launched = state_home .. "/rex/session-launch"
+
+local function call(method, args)
+  local result, err = rex.call(method, args or {})
+  if not result then error(err, 0) end
+  return result
+end
+
+local function id_suffix(id, kind)
+  local suffix = type(id) == "string" and id:match("^" .. kind .. ":([%da-f%-]+)$")
+  if suffix and #suffix == 36 then return suffix end
+end
+
+-- Rex IDs are UUIDv7, so the first 48 bits are the creation time in ms.
+local function created_ms(id)
+  local high, low = id and id:match(":(%x%x%x%x%x%x%x%x)%-(%x%x%x%x)")
+  if not high then return nil end
+  return tonumber(high .. low, 16)
+end
+
+local function ensure_dir(path)
+  local result = rex.exec({ "/bin/mkdir", "-p", path }, { timeout = 5 })
+  if not result or not result.ok then error("Could not create " .. path, 0) end
+end
+
+local function write_file(path, text)
+  local file = assert(io.open(path, "w"))
+  assert(file:write(text))
+  assert(file:close())
+end
+
+local function read_file(path)
+  local file = io.open(path, "r")
+  if not file then return nil end
+  local text = file:read("*l")
+  file:close()
+  return text
+end
+
+local function mark_pending(block_id, session_id)
+  local suffix = assert(id_suffix(block_id, "block"), "A Rex pane is required")
+  ensure_dir(M.pending)
+  write_file(M.pending .. "/" .. suffix, session_id .. "\n")
+end
+
+local function trim(text)
+  return (text:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function unique_label(base, except_id)
+  local taken = {}
+  for _, session in ipairs(call("session.list").sessions or {}) do
+    if session.session_id ~= except_id then taken[session.label] = true end
+  end
+  local label, n = base, 2
+  while taken[label] do
+    label = base .. "-" .. n
+    n = n + 1
+  end
+  return label
+end
+
+local function tilde(path)
+  if path == home then return "~" end
+  if path:sub(1, #home + 1) == home .. "/" then return "~" .. path:sub(#home + 1) end
+  return path
+end
+
+local function expand_home(path)
+  if path == "~" then return home end
+  if path:sub(1, 2) == "~/" then return home .. path:sub(2) end
+  return path
+end
+
+-- zoxide wherever it is installed; the server's PATH may not include it.
+local function find_zoxide()
+  for _, path in ipairs({ "/opt/homebrew/bin/zoxide", "/usr/local/bin/zoxide",
+    home .. "/.local/bin/zoxide", home .. "/.cargo/bin/zoxide", home .. "/.nix-profile/bin/zoxide",
+    "/usr/bin/zoxide" }) do
+    local found = rex.exec({ "/bin/test", "-x", path }, { timeout = 2 })
+    if found and found.ok then return path end
+  end
+  local found = rex.exec({ "/bin/sh", "-lc", "command -v zoxide" }, { timeout = 3 })
+  if found and found.ok and trim(found.stdout) ~= "" then return trim(found.stdout) end
+end
+
+-- Directories to offer: zoxide's list, most used first, then each root's subfolders.
+local function candidate_dirs()
+  local dirs, seen = {}, { [home] = true }
+  local function add(path)
+    path = trim(path):gsub("/+$", "")
+    if path ~= "" and not seen[path] and #dirs < M.options.max_dirs then
+      seen[path] = true
+      dirs[#dirs + 1] = path
+    end
+  end
+  local zoxide = M.options.zoxide and find_zoxide()
+  local listed = zoxide and rex.exec({ zoxide, "query", "--list" }, { timeout = 3 })
+  if listed and listed.ok then
+    for line in listed.stdout:gmatch("[^\n]+") do add(line) end
+  end
+  for _, root in ipairs(M.options.dir_roots or {}) do
+    local result = rex.exec({ "/usr/bin/find", expand_home(root), "-mindepth", "1", "-maxdepth", "1",
+      "-type", "d", "-not", "-name", ".*" }, { timeout = 3 })
+    if result and result.ok then
+      local found = {}
+      for line in result.stdout:gmatch("[^\n]+") do found[#found + 1] = line end
+      table.sort(found)
+      for _, path in ipairs(found) do add(path) end
+    end
+  end
+  return dirs
+end
+
+local function looks_like_path(text)
+  return text:match("^[~/.]") ~= nil or text:find("/", 1, true) ~= nil
+end
+
+-- Expand ~ and relative paths (from ~), and return the absolute directory.
+local function resolve_dir(text)
+  local path = expand_home(text)
+  if path:sub(1, 1) ~= "/" then path = home .. "/" .. path end
+  local result = rex.exec({ "/bin/sh", "-c", 'cd -- "$1" 2>/dev/null && pwd', "sh", path }, { timeout = 3 })
+  if not result or not result.ok then error("Not a directory: " .. text, 0) end
+  return trim(result.stdout)
+end
+
+-- Ask for a name or a directory. Returns a table with label and/or dir,
+-- {} to name the session after its first cd, or nil when cancelled.
+local function ask_target(title)
+  local items = {
+    { id = "later", title = "Name It Later", subtitle = "Use the first directory you cd into", icon = "clock" },
+  }
+  for _, dir in ipairs(candidate_dirs()) do
+    items[#items + 1] = { id = dir, title = dir:match("([^/]+)$"), subtitle = tilde(dir), icon = "folder" }
+  end
+  local choice, reason, detail = rex.ui.pick {
+    title = title,
+    placeholder = "Type a name or path, or choose a directory",
+    items = items,
+    allow_other = true,
+  }
+  if choice == nil then
+    if reason == "cancelled" then return nil end
+    error("Could not ask for a session name: " .. (detail or reason or "no answer"), 0)
+  end
+  if choice == "later" then return {} end
+  local text = type(choice) == "table" and trim(choice.text) or choice
+  if text == "" then return {} end
+  if type(choice) == "table" and not looks_like_path(text) then return { label = text } end
+  local dir = resolve_dir(text)
+  return { dir = dir, label = dir == "/" and "root" or dir:match("([^/]+)$") }
+end
+
+local function shell_quote(text)
+  return "'" .. text:gsub("'", [['\'']]) .. "'"
+end
+
+-- Name an existing session as asked; cd its pane when a directory was chosen.
+local function apply_target(session_id, block_id, target)
+  if target.label then
+    call("session.set_label", { session_id = session_id, label = unique_label(target.label, session_id) })
+  elseif block_id then
+    mark_pending(block_id, session_id)
+  end
+  if target.dir and block_id then
+    rex.block.call("com.superlogical.terminal", "write", {
+      block_id = block_id, data = "cd -- " .. shell_quote(target.dir) .. "\r",
+    })
+  end
+end
+
+local function app_clients()
+  local apps = {}
+  for _, client in ipairs(call("client.list").clients or {}) do
+    if client.info and client.info.kind == "app" and client.connection_state == "connected" then
+      apps[#apps + 1] = client
+    end
+  end
+  return apps
+end
+
+-- Show a session in the app that asked, or in every connected app.
+local function show_session(ctx, session_id, window_id)
+  local args = { session_id = session_id, window_id = window_id }
+  if ctx.client_id and (ctx.origin == "palette" or ctx.origin == "key") then
+    rex.client.queue("session.select", args)
+    return
+  end
+  for _, app in ipairs(app_clients()) do
+    rex.call("client.perform", { client_id = app.client_id, action = "session.select", args = args })
+  end
+end
+
+-- The app's Settings > Shell > Startup command, as an argv, or nil when unset.
+-- Plain words are split on spaces; anything shell-like runs through sh.
+local function startup_command()
+  local result = rex.exec({ "/usr/bin/defaults", "read", "com.superlogical.rex",
+    "Workspace.terminalStartupCommand" }, { timeout = 5 })
+  if not result or not result.ok then return nil end
+  local command = trim(result.stdout)
+  if command == "" then return nil end
+  if command:match("^[%w%s/._+=:,@%-]+$") then
+    local argv = {}
+    for word in command:gmatch("%S+") do argv[#argv + 1] = word end
+    return argv
+  end
+  return { "/bin/sh", "-c", "exec " .. command }
+end
+
+function M.new_session(ctx)
+  local target = ask_target("New Session")
+  if target == nil then return end
+  local command = startup_command()
+  local options = { command = command, cwd = target.dir }
+  local session = call("session.create", {
+    label = target.label and unique_label(target.label) or nil,
+    initial_windows = {
+      { layout = rex.layout.block {
+        flavor = "com.superlogical.terminal.shell",
+        options = next(options) and options or nil,
+      } },
+    },
+  })
+  local window = session.initial_windows and session.initial_windows[1] or {}
+  local block_id = window.block_ids and window.block_ids[1]
+  if not target.label and block_id then mark_pending(block_id, session.session_id) end
+  show_session(ctx, session.session_id, window.window_id)
+  return { session_id = session.session_id, label = target.label, dir = target.dir }
+end
+
+-- Called by the shell hook when a pane changes directory.
+function M.autoname(ctx, args)
+  local block_id, dir = args.block, args.dir
+  local suffix = id_suffix(block_id, "block")
+  if not suffix or type(dir) ~= "string" then return end
+  local marker = M.pending .. "/" .. suffix
+  local session_id = read_file(marker)
+  if not session_id then return end
+  dir = dir:gsub("/+$", "")
+  -- Going home isn't a choice of project; wait for a real directory.
+  if dir == "" or dir == home then return { waiting = true } end
+  os.remove(marker)
+  local base = dir:match("([^/]+)$")
+  local label = unique_label(base, session_id)
+  local ok, err = rex.call("session.set_label", { session_id = session_id, label = label })
+  if not ok then error(err, 0) end
+  return { session_id = session_id, label = label }
+end
+
+-- Called by the shell hook at a new shell's first prompt. When the Rex app
+-- has just opened and made a fresh session, offer the existing sessions.
+function M.launch(ctx, args)
+  if not M.options.launch_picker then return end
+  local block_id, session_id = args.block, ctx.session_id
+  if not id_suffix(block_id, "block") or not id_suffix(session_id, "session") then return end
+  local session_ms = created_ms(session_id)
+  local now_ms = os.time() * 1000
+  if not session_ms or now_ms - session_ms > 60000 then return end
+
+  -- Only a session with this pane alone, made just after an app connected.
+  local view = call("session.view", { session_id = session_id })
+  local panes = 0
+  for _, tab in ipairs(view.windows or {}) do
+    for _, layer in ipairs(tab.layers or {}) do
+      for _, pane in ipairs(layer.blocks or {}) do
+        panes = panes + 1
+        if pane.block_id ~= block_id then return end
+      end
+    end
+  end
+  if panes ~= 1 then return end
+  local launching
+  for _, app in ipairs(app_clients()) do
+    local connected = created_ms(app.client_id)
+    if connected and session_ms >= connected and session_ms - connected <= M.options.launch_window_ms then
+      launching = app
+    end
+  end
+  if not launching then return end
+  ensure_dir(M.launched)
+  local guard = M.launched .. "/" .. id_suffix(launching.client_id, "client")
+  if read_file(guard) then return end
+  write_file(guard, session_id .. "\n")
+
+  local items = {}
+  for _, session in ipairs(call("session.list").sessions or {}) do
+    if session.session_id ~= session_id then
+      items[#items + 1] = { id = session.session_id, title = session.label, icon = "terminal" }
+    end
+  end
+  items[#items + 1] = { id = "new", title = "New Session…", subtitle = "Keep the session Rex just opened and name it", icon = "plus" }
+
+  local choice, reason, detail = rex.ui.pick {
+    title = "Open Session",
+    placeholder = "Choose a session",
+    items = items,
+  }
+  if choice == nil and reason ~= "cancelled" then
+    error("Could not show the session picker: " .. (detail or reason or "no answer"), 0)
+  end
+  if choice and choice ~= "new" then
+    show_session(ctx, choice)
+    call("session.destroy", { session_id = session_id })
+    return { session_id = choice }
+  end
+  -- Cancelling keeps the new session; its first cd will name it.
+  local target = choice == "new" and ask_target("Name This Session") or {}
+  apply_target(session_id, block_id, target or {})
+  return { session_id = session_id }
+end
+
+function M.setup(options)
+  M.options = {}
+  for k, v in pairs(defaults) do M.options[k] = v end
+  for key, value in pairs(options or {}) do M.options[key] = value end
+  rex.action {
+    name = "new_named_session",
+    title = "New Session…",
+    description = "Create a session and name it, or name it after the first directory you cd into.",
+    category = "Session",
+    keywords = "create session add name",
+    run = M.new_session,
+  }
+  rex.action {
+    name = "autoname_session",
+    title = "Name Session from Directory",
+    category = "Session",
+    args = { block = "string", dir = "string" },
+    run = M.autoname,
+  }
+  rex.action {
+    name = "launch_session_picker",
+    title = "Open Session at Launch",
+    category = "Session",
+    args = { block = "string" },
+    run = M.launch,
+  }
+  if M.options.key then rex.bind(M.options.key, "new_named_session") end
+end
+
+-- Backwards-compatible alias for direct callers.
+M.register = M.setup
+
+return M
