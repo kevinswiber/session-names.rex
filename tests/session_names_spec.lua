@@ -73,6 +73,7 @@ do
     layout = rex.layout,
     client = rex.client,
     block = rex.block,
+    file_exists = sn.file_exists,
     pending = sn.pending,
   }
 
@@ -111,10 +112,6 @@ do
         events[#events + 1] = "sleep:" .. tostring(argv[2])
         return { ok = true, stdout = "" }
       end
-      if argv[1] == "/bin/test" then
-        if cfg.has_rex == false then return { ok = false, stdout = "" } end
-        return { ok = argv[3] == "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex", stdout = "" }
-      end
       if argv[1] == "/usr/bin/defaults" then return { ok = false, stdout = "" } end
       if argv[1] == "/bin/sh" then
         if argv[2] == "-lc" then
@@ -127,6 +124,10 @@ do
         return { ok = true, stdout = cfg.resolved_dir or "" }
       end
       return { ok = false, stdout = "" }
+    end
+    sn.file_exists = function(path)
+      if cfg.has_rex == false then return false end
+      return path == "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
     end
     rex.call = function(method, args)
       events[#events + 1] = method
@@ -165,13 +166,16 @@ do
         queued[#queued + 1] = { action = action, args = args }
       end,
     }
-    rex.block = {
-      call = function(kind, method, args)
-        events[#events + 1] = "block." .. method
-        writes[#writes + 1] = { kind = kind, method = method, args = args }
-        return { ok = true }
-      end,
-    }
+    rex.block = function(target, kind)
+      return {
+        id = target,
+        write = function(self, args)
+          events[#events + 1] = "block.write"
+          writes[#writes + 1] = { target = target, kind = kind, method = "write", args = args }
+          return { ok = true }
+        end,
+      }
+    end
     rex.ui = {
       pick = function(opts)
         events[#events + 1] = "ui.pick"
@@ -236,6 +240,7 @@ do
   assert(not r2.pending_after, "pending marker should be cleared before cd")
   assert(#r2.labels == 1 and r2.labels[1].label == "my-app", "session should be named after directory")
   assert(#r2.writes == 1 and r2.writes[1].args.data == "cd -- '/tmp/my-app'\r", "pane should cd to chosen dir")
+  assert(r2.writes[1].target == fake_block and r2.writes[1].kind == "com.superlogical.terminal", "cd should go to the new terminal pane")
 
   -- 4c. Cancelling (Esc) keeps the new session and clears pending so cd won't rename it
   local r3 = run_case({
@@ -277,7 +282,7 @@ do
     end,
   })
   assert(#pick_log == 2, "expected target picker + inline approval picker")
-  assert(pick_log[1].items[1].icon == "exclamationmark.triangle", "pending hook should warn on Name It Later")
+  assert(pick_log[1].items[1].icon == "gear", "pending hook should warn on Name It Later")
   assert(pick_log[1].items[1].subtitle:find("not approved", 1, true), "pending subtitle should mention approval")
   assert(approved, "Approve Shell Hooks & Continue should invoke lazy.manage.shell.approve")
   assert(r5.pending_after, "approving should keep pending marker")
@@ -364,6 +369,7 @@ do
   rex.layout = saved.layout
   rex.client = saved.client
   rex.block = saved.block
+  sn.file_exists = saved.file_exists
   sn.pending = saved.pending
 end
 

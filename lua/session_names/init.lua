@@ -58,9 +58,44 @@ local function created_ms(id)
   return tonumber(high .. low, 16)
 end
 
+local function trim(text)
+  return (text:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+-- Directories already created by this config load, so repeat calls skip mkdir.
+local made_dirs = {}
+
 local function ensure_dir(path)
+  if made_dirs[path] then return end
   local result = rex.exec({ "/bin/mkdir", "-p", path }, { timeout = 5 })
   if not result or not result.ok then error("Could not create " .. path, 0) end
+  made_dirs[path] = true
+end
+
+-- Whether a file exists, checked without starting a process.
+function M.file_exists(path)
+  local file = io.open(path, "r")
+  if not file then return false end
+  file:close()
+  return true
+end
+
+-- The first of paths that exists, else what `command -v name` finds in a
+-- login shell. Results are kept until the next setup(): the server's PATH may
+-- not include the tool, and the login-shell fallback is slow.
+local found_bins = {}
+local function find_bin(name, paths)
+  if found_bins[name] ~= nil then return found_bins[name] or nil end
+  for _, path in ipairs(paths) do
+    if M.file_exists(path) then
+      found_bins[name] = path
+      return path
+    end
+  end
+  local found = rex.exec({ "/bin/sh", "-lc", "command -v " .. name }, { timeout = 3 })
+  local path = found and found.ok and trim(found.stdout) or ""
+  found_bins[name] = path ~= "" and path or false
+  return found_bins[name] or nil
 end
 
 local function write_file(path, text)
@@ -88,10 +123,6 @@ local function clear_pending(block_id)
   if suffix then os.remove(M.pending .. "/" .. suffix) end
 end
 
-local function trim(text)
-  return (text:gsub("^%s+", ""):gsub("%s+$", ""))
-end
-
 local function unique_label(base, except_id)
   local taken = {}
   for _, session in ipairs(call("session.list").sessions or {}) do
@@ -117,23 +148,16 @@ local function expand_home(path)
   return path
 end
 
--- zoxide wherever it is installed; the server's PATH may not include it.
 local function find_zoxide()
-  for _, path in ipairs({ "/opt/homebrew/bin/zoxide", "/usr/local/bin/zoxide",
+  return find_bin("zoxide", { "/opt/homebrew/bin/zoxide", "/usr/local/bin/zoxide",
     home .. "/.local/bin/zoxide", home .. "/.cargo/bin/zoxide", home .. "/.nix-profile/bin/zoxide",
-    "/usr/bin/zoxide" }) do
-    local found = rex.exec({ "/bin/test", "-x", path }, { timeout = 2 })
-    if found and found.ok then return path end
-  end
-  local found = rex.exec({ "/bin/sh", "-lc", "command -v zoxide" }, { timeout = 3 })
-  if found and found.ok and trim(found.stdout) ~= "" then return trim(found.stdout) end
+    "/usr/bin/zoxide" })
 end
 
--- rex CLI wherever it is installed; the server's PATH may not include it.
 -- Avoid /Applications/Rex.app/Contents/MacOS/rex: on case-insensitive macOS
 -- volumes that matches the GUI binary "Rex", not the CLI.
 local function find_rex()
-  for _, path in ipairs({
+  return find_bin("rex", {
     home .. "/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex",
     "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex",
     home .. "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex",
@@ -141,12 +165,7 @@ local function find_rex()
     "/usr/local/bin/rex",
     home .. "/.local/bin/rex",
     "/usr/bin/rex",
-  }) do
-    local found = rex.exec({ "/bin/test", "-x", path }, { timeout = 2 })
-    if found and found.ok then return path end
-  end
-  local found = rex.exec({ "/bin/sh", "-lc", "command -v rex" }, { timeout = 3 })
-  if found and found.ok and trim(found.stdout) ~= "" then return trim(found.stdout) end
+  })
 end
 
 -- Directories to offer: zoxide's list, most used first, then each root's subfolders.
@@ -218,13 +237,13 @@ local function maybe_approve_shell_hook(hook_state, lazy_shell)
         id = "approve",
         title = "Approve Shell Hooks & Continue",
         subtitle = "Pin SHA-256 and enable in lazy.rex (takes effect in new shells)",
-        icon = "checkmark.shield",
+        icon = "gear",
       },
       {
         id = "skip",
         title = "Continue Without Auto-Naming",
         subtitle = "Keep Rex's generated session name (shell hook stays disabled)",
-        icon = "arrow.right.circle",
+        icon = "tag",
       },
     },
   }
@@ -252,7 +271,7 @@ local function ask_target(title)
     icon = "clock",
   }
   if not hook_active then
-    later_item.icon = "exclamationmark.triangle"
+    later_item.icon = "gear"
     if hook_state == "pending" then
       later_item.subtitle = "Shell hook not approved yet — select to approve"
     elseif hook_state == "changed" then
@@ -311,9 +330,9 @@ local function apply_target(session_id, block_id, target)
     mark_pending(block_id, session_id)
   end
   if target.dir and block_id then
-    rex.block.call("com.superlogical.terminal", "write", {
-      block_id = block_id, data = "cd -- " .. shell_quote(target.dir) .. "\r",
-    })
+    local pane, err = rex.block(block_id, "com.superlogical.terminal")
+    if not pane then error("Could not find the new pane: " .. tostring(err), 0) end
+    pane:write { data = "cd -- " .. shell_quote(target.dir) .. "\r" }
   end
 end
 
@@ -530,6 +549,7 @@ end
 
 function M.setup(options)
   M.options = copy_defaults()
+  found_bins = {}
   for key, value in pairs(options or {}) do M.options[key] = value end
   rex.action {
     name = "new_named_session",

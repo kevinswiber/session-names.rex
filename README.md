@@ -12,6 +12,8 @@ A [Rex](https://www.superlogical.com/rex/docs) plugin that makes creating and sw
 - [lazy.rex](https://github.com/kevinswiber/lazy.rex) (or manual `require`/`dofile` in `init.lua`)
 - [`zoxide`](https://github.com/ajeetdsouza/zoxide) *(optional — offered first in the directory picker when installed)*
 
+Rex changes quickly, so this plugin tracks the latest Rex preview rather than a range of versions. Last tested with the Rex Mac app 1.0.1 (build 2352) and Rex server/CLI 1.0.2 (snapshot 3112, API revision 40) on 2026-12-09.
+
 ## Installation
 
 ### With `lazy.rex`
