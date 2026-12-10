@@ -209,23 +209,23 @@ local function resolve_dir(text)
   return trim(result.stdout)
 end
 
--- Check whether lazy.rex is managing our shell hooks and whether they are active.
--- Returns (active, state, lazy_shell_module). Falls back cleanly when used without lazy.rex.
+-- Check whether clutch.rex is managing our shell hooks and whether they are active.
+-- Returns (active, state, clutch_shell_module). Falls back cleanly when used without clutch.rex.
 local function shell_hook_state()
-  local ok, lazy_shell = pcall(require, "lazy.manage.shell")
-  if not ok or type(lazy_shell) ~= "table" or type(lazy_shell.plugin_state) ~= "function" then
+  local ok, clutch_shell = pcall(require, "clutch.manage.shell")
+  if not ok or type(clutch_shell) ~= "table" or type(clutch_shell.plugin_state) ~= "function" then
     return true, "unknown", nil
   end
-  local active, state = lazy_shell.plugin_state("session-names.rex")
+  local active, state = clutch_shell.plugin_state("session-names.rex")
   if state == "none" then
     return true, "unknown", nil
   end
-  return active, state, lazy_shell
+  return active, state, clutch_shell
 end
 
 -- Ask the user whether to approve pending/changed shell hooks before creating a "Name It Later" session.
-local function maybe_approve_shell_hook(hook_state, lazy_shell)
-  if not lazy_shell or (hook_state ~= "pending" and hook_state ~= "changed") then
+local function maybe_approve_shell_hook(hook_state, clutch_shell)
+  if not clutch_shell or (hook_state ~= "pending" and hook_state ~= "changed") then
     return {}
   end
   local verb = hook_state == "changed" and "updated & paused" or "not approved yet"
@@ -236,7 +236,7 @@ local function maybe_approve_shell_hook(hook_state, lazy_shell)
       {
         id = "approve",
         title = "Approve Shell Hooks & Continue",
-        subtitle = "Pin SHA-256 and enable in lazy.rex (takes effect in new shells)",
+        subtitle = "Pin SHA-256 and enable in clutch.rex (takes effect in new shells)",
         icon = "gear",
       },
       {
@@ -252,7 +252,7 @@ local function maybe_approve_shell_hook(hook_state, lazy_shell)
     error("Could not prompt for shell hook approval: " .. (detail or reason or "no answer"), 0)
   end
   if decision == "approve" then
-    local ok, err = lazy_shell.approve("session-names.rex")
+    local ok, err = clutch_shell.approve("session-names.rex")
     if not ok then error("Could not approve shell hooks: " .. tostring(err), 0) end
     return {}
   end
@@ -263,7 +263,7 @@ end
 -- {} to name the session after its first cd, { skip_autoname = true } to keep
 -- Rex's default name without arming cd detection, or nil when cancelled.
 local function ask_target(title)
-  local hook_active, hook_state, lazy_shell = shell_hook_state()
+  local hook_active, hook_state, clutch_shell = shell_hook_state()
   local later_item = {
     id = "later",
     title = "Name It Later",
@@ -298,7 +298,7 @@ local function ask_target(title)
   if choice == "later" then
     if not hook_active then
       if hook_state == "disabled" then return { skip_autoname = true } end
-      return maybe_approve_shell_hook(hook_state, lazy_shell)
+      return maybe_approve_shell_hook(hook_state, clutch_shell)
     end
     return {}
   end
@@ -306,7 +306,7 @@ local function ask_target(title)
   if text == "" then
     if not hook_active then
       if hook_state == "disabled" then return { skip_autoname = true } end
-      return maybe_approve_shell_hook(hook_state, lazy_shell)
+      return maybe_approve_shell_hook(hook_state, clutch_shell)
     end
     return {}
   end

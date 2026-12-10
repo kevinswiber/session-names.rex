@@ -260,10 +260,10 @@ do
   assert(#r4.queued == 1 and r4.queued[1].action == "session.select", "should still queue session.select")
   assert(r4.pending_after, "Name It Later should keep pending marker")
 
-  -- 4e. When lazy.manage.shell reports pending hooks, Name It Later warns and offers inline approval
+  -- 4e. When clutch.manage.shell reports pending hooks, Name It Later warns and offers inline approval
   local approved = false
   local pick_log = {}
-  package.loaded["lazy.manage.shell"] = {
+  package.loaded["clutch.manage.shell"] = {
     plugin_state = function(name)
       assert(name == "session-names.rex")
       return false, "pending"
@@ -284,7 +284,7 @@ do
   assert(#pick_log == 2, "expected target picker + inline approval picker")
   assert(pick_log[1].items[1].icon == "gear", "pending hook should warn on Name It Later")
   assert(pick_log[1].items[1].subtitle:find("not approved", 1, true), "pending subtitle should mention approval")
-  assert(approved, "Approve Shell Hooks & Continue should invoke lazy.manage.shell.approve")
+  assert(approved, "Approve Shell Hooks & Continue should invoke clutch.manage.shell.approve")
   assert(r5.pending_after, "approving should keep pending marker")
 
   -- 4f. Choosing Continue Without Auto-Naming clears pending marker cleanly
@@ -297,7 +297,7 @@ do
     end,
   })
   assert(not r6.pending_after, "skipping auto-naming should clear pending marker")
-  package.loaded["lazy.manage.shell"] = nil
+  package.loaded["clutch.manage.shell"] = nil
 
   -- 4g. If the session was closed before name_new_session opened, skip the picker
   local r7 = run_case({

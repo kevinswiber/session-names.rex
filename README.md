@@ -9,16 +9,16 @@ A [Rex](https://www.superlogical.com/rex/docs) plugin that makes creating and sw
 ## Requirements
 
 - [Rex](https://www.superlogical.com/rex/docs)
-- [lazy.rex](https://github.com/kevinswiber/lazy.rex) (or manual `require`/`dofile` in `init.lua`)
+- [clutch.rex](https://github.com/kevinswiber/clutch.rex) (or manual `require`/`dofile` in `init.lua`)
 - [`zoxide`](https://github.com/ajeetdsouza/zoxide) *(optional — offered first in the directory picker when installed)*
 
 Rex changes quickly, so this plugin tracks the latest Rex preview rather than a range of versions. Last tested with the Rex Mac app 1.0.1 (build 2352) and Rex server/CLI 1.0.2 (snapshot 3112, API revision 40) on 2026-12-09.
 
 ## Installation
 
-### With `lazy.rex`
+### With `clutch.rex`
 
-1. If you haven't set up [`lazy.rex`](https://github.com/kevinswiber/lazy.rex) yet, follow the [lazy.rex installation instructions](https://github.com/kevinswiber/lazy.rex#installation) to bootstrap it in `~/.config/rex/init.lua`.
+1. If you haven't set up [`clutch.rex`](https://github.com/kevinswiber/clutch.rex) yet, follow the [clutch.rex installation instructions](https://github.com/kevinswiber/clutch.rex#installation) to bootstrap it in `~/.config/rex/init.lua`.
 2. Add a plugin spec in `~/.config/rex/plugins/session_names.lua`:
 
 ```lua
@@ -30,7 +30,7 @@ return {
 }
 ```
 
-3. Reload your Rex config (`rex config reload`) and run **Plugins: Sync** from the command palette (or `rex do lazy_sync reload=true`).
+3. Reload your Rex config (`rex config reload`) and run **Plugins: Sync** from the command palette (or `rex do clutch_sync reload=true`).
 4. Wire up the [shell hook](#shell-hooks) for your shell so *Name It Later* and *Open Session at Launch* work automatically.
 
 ### Without a plugin manager
@@ -89,28 +89,28 @@ return {
 
 The **Name It Later** (`cd`) and **Open Session at Launch** features use lightweight shell hooks.
 
-### Managed via `lazy.rex` (recommended)
+### Managed via `clutch.rex` (recommended)
 
 Set `shell = true` in your spec (or approve the prompt during **Plugins: Sync** / **Plugins: Shell Hooks**), and add one static line once to your shell config:
 
 - **Zsh** (`~/.zshrc`):
   ```zsh
-  source "${XDG_DATA_HOME:-$HOME/.local/share}/rex/lazy/shell/init.zsh"
+  source "${XDG_DATA_HOME:-$HOME/.local/share}/rex/clutch/shell/init.zsh"
   ```
 - **Bash** (`~/.bashrc`):
   ```bash
-  source "${XDG_DATA_HOME:-$HOME/.local/share}/rex/lazy/shell/init.bash"
+  source "${XDG_DATA_HOME:-$HOME/.local/share}/rex/clutch/shell/init.bash"
   ```
 - **Fish** (`~/.config/fish/config.fish`):
   ```fish
-  source "$HOME/.local/share/rex/lazy/shell/init.fish"
+  source "$HOME/.local/share/rex/clutch/shell/init.fish"
   ```
 
-### Direct sourcing (without `lazy.rex` shell loader)
+### Direct sourcing (without `clutch.rex` shell loader)
 
-- **Zsh** (`~/.zshrc`): `source "${XDG_DATA_HOME:-$HOME/.local/share}/rex/lazy/session-names.rex/shell/zsh/rex-session-names.zsh"`
-- **Bash** (`~/.bashrc`): `source "${XDG_DATA_HOME:-$HOME/.local/share}/rex/lazy/session-names.rex/shell/bash/rex-session-names.bash"`
-- **Fish**: `ln -sf ~/.local/share/rex/lazy/session-names.rex/shell/fish/conf.d/rex-session-names.fish ~/.config/fish/conf.d/rex-session-names.fish`
+- **Zsh** (`~/.zshrc`): `source "${XDG_DATA_HOME:-$HOME/.local/share}/rex/clutch/session-names.rex/shell/zsh/rex-session-names.zsh"`
+- **Bash** (`~/.bashrc`): `source "${XDG_DATA_HOME:-$HOME/.local/share}/rex/clutch/session-names.rex/shell/bash/rex-session-names.bash"`
+- **Fish**: `ln -sf ~/.local/share/rex/clutch/session-names.rex/shell/fish/conf.d/rex-session-names.fish ~/.config/fish/conf.d/rex-session-names.fish`
 
 ## Testing
 
