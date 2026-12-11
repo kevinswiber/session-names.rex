@@ -11,6 +11,7 @@ local registered_bindings = {}
 local forward_to_rex = true
 
 if type(rex) ~= "table" then
+  ---@diagnostic disable-next-line: missing-fields
   _G.rex = {
     action = function(def)
       registered_actions[def.name] = def
@@ -22,13 +23,15 @@ if type(rex) ~= "table" then
 else
   local orig_action = rex.action
   local orig_bind = rex.bind
-  rex.action = function(def)
+  ---@type table
+  local mock_rex = rex
+  mock_rex.action = function(def)
     registered_actions[def.name] = def
     if forward_to_rex then
       return orig_action(def)
     end
   end
-  rex.bind = function(key, action, args)
+  mock_rex.bind = function(key, action, args)
     registered_bindings[key] = action
     if forward_to_rex then
       return orig_bind(key, action, args)
@@ -66,6 +69,9 @@ assert(registered_bindings["cmd+n"] == "new_named_session", "default binding sho
 -- 4. new_session creates & selects the session immediately, then name_new_session
 --    waits for the app to attach and prompts over the new session window.
 do
+  ---@type table
+  local mock_rex = rex
+
   local saved = {
     call = rex.call,
     exec = rex.exec,
@@ -87,7 +93,10 @@ do
 
   local function file_exists(path)
     local f = io.open(path, "r")
-    if f then f:close(); return true end
+    if f then
+      f:close()
+      return true
+    end
     return false
   end
 
@@ -100,19 +109,26 @@ do
     local queued = {}
     local writes = {}
     local labels = {}
+    ---@type { bin: string, session: string, block: string, client: string }?
     local spawned = nil
     local list_calls = 0
 
-    rex.layout = {
-      block = function(spec) return spec end,
+    mock_rex.layout = {
+      block = function(spec)
+        return spec
+      end,
     }
-    rex.exec = function(argv)
-      if argv[1] == "/bin/mkdir" then return { ok = true, stdout = "" } end
+    mock_rex.exec = function(argv)
+      if argv[1] == "/bin/mkdir" then
+        return { ok = true, stdout = "" }
+      end
       if argv[1] == "/bin/sleep" then
         events[#events + 1] = "sleep:" .. tostring(argv[2])
         return { ok = true, stdout = "" }
       end
-      if argv[1] == "/usr/bin/defaults" then return { ok = false, stdout = "" } end
+      if argv[1] == "/usr/bin/defaults" then
+        return { ok = false, stdout = "" }
+      end
       if argv[1] == "/bin/sh" then
         if argv[2] == "-lc" then
           return { ok = false, stdout = "" }
@@ -125,11 +141,14 @@ do
       end
       return { ok = false, stdout = "" }
     end
+    ---@diagnostic disable-next-line: duplicate-set-field
     sn.file_exists = function(path)
-      if cfg.has_rex == false then return false end
+      if cfg.has_rex == false then
+        return false
+      end
       return path == "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
     end
-    rex.call = function(method, args)
+    mock_rex.call = function(method, args)
       events[#events + 1] = method
       if method == "session.create" then
         return {
@@ -152,7 +171,9 @@ do
       elseif method == "session.attach" then
         return { ok = true }
       elseif method == "session.list" then
-        if cfg.session_closed then return { sessions = {} } end
+        if cfg.session_closed then
+          return { sessions = {} }
+        end
         return { sessions = { { session_id = fake_session, label = "calm-otter" } } }
       elseif method == "session.set_label" then
         labels[#labels + 1] = args
@@ -160,28 +181,30 @@ do
       end
       return { ok = true }
     end
-    rex.client = {
+    mock_rex.client = {
       queue = function(action, args)
         events[#events + 1] = "client.queue:" .. action
         queued[#queued + 1] = { action = action, args = args }
       end,
     }
-    rex.block = function(target, kind)
+    mock_rex.block = function(target, kind)
       return {
         id = target,
-        write = function(self, args)
+        write = function(_, args)
           events[#events + 1] = "block.write"
           writes[#writes + 1] = { target = target, kind = kind, method = "write", args = args }
           return { ok = true }
         end,
       }
     end
-    rex.ui = {
+    mock_rex.ui = {
       pick = function(opts)
         events[#events + 1] = "ui.pick"
         if cfg.on_pick then
           local c, r = cfg.on_pick(opts)
-          if c ~= nil or r ~= nil then return c, r end
+          if c ~= nil or r ~= nil then
+            return c, r
+          end
         end
         return cfg.pick_choice, cfg.pick_reason
       end,
@@ -218,19 +241,33 @@ do
   local r1 = run_case({
     attach_on_poll = 2,
     pick_choice = { text = "api-work" },
-    on_pick = function() pending_during_pick = file_exists(marker_path) end,
+    on_pick = function()
+      pending_during_pick = file_exists(marker_path)
+    end,
   })
   assert(r1.events[1] == "session.create", "expected session.create first, got " .. tostring(r1.events[1]))
-  assert(r1.events[2] == "client.queue:session.select", "expected queued session.select second, got " .. tostring(r1.events[2]))
-  assert(r1.events[3] == "spawn:name_new_session", "expected detached picker spawn third, got " .. tostring(r1.events[3]))
+  assert(
+    r1.events[2] == "client.queue:session.select",
+    "expected queued session.select second, got " .. tostring(r1.events[2])
+  )
+  assert(
+    r1.events[3] == "spawn:name_new_session",
+    "expected detached picker spawn third, got " .. tostring(r1.events[3])
+  )
   assert(r1.events[4] == "client.list", "expected wait poll before ui.pick, got " .. tostring(r1.events[4]))
   assert(r1.pending_after_create, "pending marker should exist immediately after session creation")
-  assert(r1.spawned and r1.spawned.session == fake_session and r1.spawned.block == fake_block, "followup should get session & block IDs")
+  assert(
+    r1.spawned and r1.spawned.session == fake_session and r1.spawned.block == fake_block,
+    "followup should get session & block IDs"
+  )
   assert(pending_during_pick, "pending marker should exist before ui.pick opens")
   assert(not r1.pending_after, "pending marker should be cleared after naming")
   assert(#r1.labels == 1 and r1.labels[1].label == "api-work", "session should be renamed to api-work")
   assert(#r1.writes == 0, "naming without a path should not write cd")
-  assert(#r1.queued == 1 and r1.queued[1].action == "session.select", "session.select should be queued via rex.client.queue")
+  assert(
+    #r1.queued == 1 and r1.queued[1].action == "session.select",
+    "session.select should be queued via rex.client.queue"
+  )
 
   -- 4b. Picking a directory clears pending, renames, and sends cd
   local r2 = run_case({
@@ -240,7 +277,10 @@ do
   assert(not r2.pending_after, "pending marker should be cleared before cd")
   assert(#r2.labels == 1 and r2.labels[1].label == "my-app", "session should be named after directory")
   assert(#r2.writes == 1 and r2.writes[1].args.data == "cd -- '/tmp/my-app'\r", "pane should cd to chosen dir")
-  assert(r2.writes[1].target == fake_block and r2.writes[1].kind == "com.superlogical.terminal", "cd should go to the new terminal pane")
+  assert(
+    r2.writes[1].target == fake_block and r2.writes[1].kind == "com.superlogical.terminal",
+    "cd should go to the new terminal pane"
+  )
 
   -- 4c. Cancelling (Esc) keeps the new session and clears pending so cd won't rename it
   local r3 = run_case({
@@ -277,7 +317,9 @@ do
   local r5 = run_case({
     on_pick = function(opts)
       pick_log[#pick_log + 1] = opts
-      if #pick_log == 1 then return "later" end
+      if #pick_log == 1 then
+        return "later"
+      end
       return "approve"
     end,
   })
@@ -292,7 +334,9 @@ do
   local r6 = run_case({
     on_pick = function(opts)
       pick_log2[#pick_log2 + 1] = opts
-      if #pick_log2 == 1 then return "later" end
+      if #pick_log2 == 1 then
+        return "later"
+      end
       return "skip"
     end,
   })
@@ -330,11 +374,13 @@ do
     sn.setup({ zoxide = false, dir_roots = {}, launch_picker = true })
 
     local idx = 0
-    rex.exec = function(argv)
-      if argv[1] == "/bin/mkdir" then return { ok = true, stdout = "" } end
+    mock_rex.exec = function(argv)
+      if argv[1] == "/bin/mkdir" then
+        return { ok = true, stdout = "" }
+      end
       return { ok = false, stdout = "" }
     end
-    rex.call = function(method)
+    mock_rex.call = function(method)
       if method == "session.view" then
         return { windows = { { layers = { { blocks = { { block_id = launch_block } } } } } } }
       elseif method == "client.list" then
@@ -344,7 +390,7 @@ do
       end
       return { ok = true }
     end
-    rex.ui = {
+    mock_rex.ui = {
       pick = function()
         idx = idx + 1
         local p = picks[idx] or { nil, "cancelled" }
@@ -359,16 +405,19 @@ do
   end
 
   assert(not run_launch_case({ { nil, "cancelled" } }), "Esc on Open Session should not arm auto-naming")
-  assert(not run_launch_case({ { "new" }, { nil, "cancelled" } }), "Esc on Name This Session from launch should not arm auto-naming")
+  assert(
+    not run_launch_case({ { "new" }, { nil, "cancelled" } }),
+    "Esc on Name This Session from launch should not arm auto-naming"
+  )
   assert(run_launch_case({ { "new" }, { "later" } }), "Name It Later from launch should arm auto-naming")
   sn.launched = saved_launched
 
-  rex.call = saved.call
-  rex.exec = saved.exec
-  rex.ui = saved.ui
-  rex.layout = saved.layout
-  rex.client = saved.client
-  rex.block = saved.block
+  mock_rex.call = saved.call
+  mock_rex.exec = saved.exec
+  mock_rex.ui = saved.ui
+  mock_rex.layout = saved.layout
+  mock_rex.client = saved.client
+  mock_rex.block = saved.block
   sn.file_exists = saved.file_exists
   sn.pending = saved.pending
 end
