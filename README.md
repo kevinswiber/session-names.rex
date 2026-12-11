@@ -122,6 +122,16 @@ rex config check tests/session_names_spec.lua
 luajit tests/session_names_spec.lua
 ```
 
+### Rex API types
+
+CI type-checks the Lua with [lua-language-server](https://github.com/LuaLS/lua-language-server) (`lua-language-server --check . --checklevel=Warning`). The check reads Rex's Lua API from the stubs in `meta/`, which are never loaded at runtime. `meta/rex_api.lua` is written by hand from the [Lua reference](https://www.superlogical.com/rex/docs/reference/lua). `meta/rex_methods.lua` holds the arguments and result of each `rex.session.<method>` and `rex.client.<method>`, generated from the API description of the `rex` on your `PATH`. After a Rex update, regenerate it:
+
+```sh
+tools/update-rex-meta.sh
+```
+
+The script starts a scratch Rex server and never talks to your own. `tests/rex_meta_spec.lua` tests the generator, under LuaJIT or Lua 5.4.
+
 ## License
 
 MIT License. See [LICENSE](LICENSE).

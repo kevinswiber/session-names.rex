@@ -47,6 +47,11 @@ jobs:
           luajit tests/session_names_spec.lua
           lua5.4 tests/session_names_spec.lua
 
+      - name: Test the Rex API type generator (LuaJIT & Lua 5.4)
+        run: |
+          luajit tests/rex_meta_spec.lua
+          lua5.4 tests/rex_meta_spec.lua
+
       - name: Syntax-check shell hooks
         run: |
           bash -n shell/bash/rex-session-names.bash
