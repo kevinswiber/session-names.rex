@@ -33,7 +33,19 @@ end
 
 M.options = copy_defaults()
 
-local home = assert(os.getenv("HOME"))
+local windows = package.config:sub(1, 1) == "\\"
+local function normalize(path)
+  return windows and path:gsub("\\", "/") or path
+end
+local home = normalize(assert(os.getenv(windows and "USERPROFILE" or "HOME")))
+
+-- Pass paths as data, including when the user types a path into the picker.
+local function powershell(script, path)
+  return rex.exec(
+    { "pwsh.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script },
+    { env = { REX_DIRECTORY = path }, timeout = 5 }
+  )
+end
 local state_home = os.getenv("XDG_STATE_HOME")
 if not state_home or state_home == "" then
   state_home = home .. "/.local/state"
@@ -81,7 +93,12 @@ local function ensure_dir(path)
   if made_dirs[path] then
     return
   end
-  local result = rex.exec({ "/bin/mkdir", "-p", path }, { timeout = 5 })
+  local result
+  if windows then
+    result = powershell("[void][IO.Directory]::CreateDirectory($env:REX_DIRECTORY)", path)
+  else
+    result = rex.exec({ "/bin/mkdir", "-p", path }, { timeout = 5 })
+  end
   if not result or not result.ok then
     error("Could not create " .. path, 0)
   end
@@ -183,6 +200,9 @@ local function expand_home(path)
 end
 
 local function find_zoxide()
+  if windows then
+    return "zoxide.exe"
+  end
   return find_bin("zoxide", {
     "/opt/homebrew/bin/zoxide",
     "/usr/local/bin/zoxide",
@@ -212,7 +232,7 @@ end
 local function candidate_dirs()
   local dirs, seen = {}, { [home] = true }
   local function add(path)
-    path = trim(path):gsub("/+$", "")
+    path = normalize(trim(path)):gsub("/+$", "")
     if path ~= "" and not seen[path] and #dirs < M.options.max_dirs then
       seen[path] = true
       dirs[#dirs + 1] = path
@@ -226,10 +246,19 @@ local function candidate_dirs()
     end
   end
   for _, root in ipairs(M.options.dir_roots or {}) do
-    local result = rex.exec(
-      { "/usr/bin/find", expand_home(root), "-mindepth", "1", "-maxdepth", "1", "-type", "d", "-not", "-name", ".*" },
-      { timeout = 3 }
-    )
+    local result
+    if windows then
+      result = powershell(
+        [[Get-ChildItem -LiteralPath $env:REX_DIRECTORY -Directory -Exclude '.*' |
+        ForEach-Object FullName]],
+        expand_home(normalize(root))
+      )
+    else
+      result = rex.exec(
+        { "/usr/bin/find", expand_home(root), "-mindepth", "1", "-maxdepth", "1", "-type", "d", "-not", "-name", ".*" },
+        { timeout = 3 }
+      )
+    end
     if result and result.ok then
       local found = {}
       for line in result.stdout:gmatch("[^\n]+") do
@@ -245,12 +274,32 @@ local function candidate_dirs()
 end
 
 local function looks_like_path(text)
+  text = normalize(text)
   return text:match("^[~/.]") ~= nil or text:find("/", 1, true) ~= nil
 end
 
 -- Expand ~ and relative paths (from ~), and return the absolute directory.
 local function resolve_dir(text)
-  local path = expand_home(text)
+  local path = expand_home(normalize(text))
+  if windows then
+    if not path:match("^%a:/") and not path:match("^//") then
+      path = home .. "/" .. path
+    end
+    local result = powershell(
+      [[if ([IO.Directory]::Exists($env:REX_DIRECTORY)) {
+      [IO.DirectoryInfo]::new($env:REX_DIRECTORY).FullName
+    } else { exit 1 }]],
+      path
+    )
+    if not result or not result.ok then
+      error("Not a directory: " .. text, 0)
+    end
+    local resolved = normalize(trim(result.stdout))
+    if resolved:match("^%a:/$") then
+      return resolved
+    end
+    return (resolved:gsub("/+$", ""))
+  end
   if path:sub(1, 1) ~= "/" then
     path = home .. "/" .. path
   end
@@ -264,6 +313,9 @@ end
 -- Check whether clutch.rex is managing our shell hooks and whether they are active.
 -- Returns (active, state, clutch_shell_module). Falls back cleanly when used without clutch.rex.
 local function shell_hook_state()
+  if windows then
+    return true, "inline", nil
+  end
   local ok, clutch_shell = pcall(require, "clutch.manage.shell")
   if not ok or type(clutch_shell) ~= "table" or type(clutch_shell.plugin_state) ~= "function" then
     return true, "unknown", nil
@@ -376,7 +428,7 @@ local function ask_target(title)
     return { label = text }
   end
   local dir = resolve_dir(text)
-  return { dir = dir, label = dir == "/" and "root" or dir:match("([^/]+)$") }
+  return { dir = dir, label = dir == "/" and "root" or dir:match("^(%a):/$") or dir:match("([^/]+)$") }
 end
 
 local function shell_quote(text)
@@ -402,7 +454,9 @@ local function apply_target(session_id, block_id, target)
     if not pane then
       error("Could not find the new pane: " .. tostring(err), 0)
     end
-    pane:write({ data = "cd -- " .. shell_quote(target.dir) .. "\r" })
+    local command = windows and ("Set-Location -LiteralPath '" .. target.dir:gsub("'", "''") .. "'")
+      or ("cd -- " .. shell_quote(target.dir))
+    pane:write({ data = command .. "\r" })
   end
 end
 
@@ -532,6 +586,56 @@ function M.name_new_session(_, args)
   return { session_id = session_id, label = target.label, dir = target.dir }
 end
 
+-- On Windows pick first so Rex can start the terminal in the selected folder.
+-- Install the first-cd callback only in a session created with Name It Later.
+local function windows_session(ctx)
+  local target = ask_target("Name This Session") or { skip_autoname = true }
+  local later = not target.label and not target.skip_autoname
+  local options = { cwd = target.dir }
+  if later then
+    ensure_dir(M.pending)
+    options.shell = "none"
+    options.command = {
+      "pwsh.exe",
+      "-NoLogo",
+      "-NoExit",
+      "-Command",
+      [[
+      $global:RexPreviousLocationAction = $ExecutionContext.SessionState.InvokeCommand.LocationChangedAction
+      $ExecutionContext.SessionState.InvokeCommand.LocationChangedAction = {
+        param($sender, $eventArgs)
+        if ($global:RexPreviousLocationAction) { $global:RexPreviousLocationAction.Invoke($sender, $eventArgs) }
+        $location = $eventArgs.NewPath
+        if ($location.Provider.Name -eq 'FileSystem' -and $location.Path -ne $HOME) {
+          rex --autostart=false do autoname_session "block=$env:REX_BLOCK" "dir=$($location.Path)" | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            $ExecutionContext.SessionState.InvokeCommand.LocationChangedAction = $global:RexPreviousLocationAction
+          }
+        }
+      }
+    ]],
+    }
+  end
+  local label = target.label and unique_label(target.label)
+  local session = call("session.create", {
+    label = label,
+    initial_windows = {
+      {
+        layout = rex.layout.block({
+          flavor = "com.superlogical.terminal.shell",
+          options = next(options) and options or nil,
+        }),
+      },
+    },
+  })
+  local window = session.initial_windows[1]
+  if later then
+    mark_pending(window.block_ids[1], session.session_id)
+  end
+  show_session(ctx, session.session_id, window.window_id)
+  return { session_id = session.session_id, label = label, dir = target.dir }
+end
+
 function M.new_session(ctx)
   -- A remote session belongs to another server, but the startup command,
   -- pending markers and detached naming CLI all use the local machine.
@@ -543,6 +647,9 @@ function M.new_session(ctx)
     return
   end
 
+  if windows then
+    return windows_session(ctx)
+  end
   local command = startup_command()
   local options = command and { command = command } or nil
   local session = call("session.create", {
@@ -587,7 +694,7 @@ function M.autoname(_, args)
   if not session_id then
     return
   end
-  dir = dir:gsub("/+$", "")
+  dir = normalize(dir):gsub("/+$", "")
   -- Going home isn't a choice of project; wait for a real directory.
   if dir == "" or dir == home then
     return { waiting = true }

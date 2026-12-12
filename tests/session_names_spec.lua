@@ -39,7 +39,26 @@ else
   end
 end
 
-local sn = require("session_names")
+-- Load both platform variants so the same cases run on Windows and Unix.
+local function load_platform(separator)
+  local config, getenv = package.config, os.getenv
+  package.config = separator .. config:sub(2)
+  os.getenv = function(name)
+    if name == "USERPROFILE" then
+      return "C:\\Users\\tester"
+    end
+    if name == "HOME" then
+      return "/home/tester"
+    end
+    return getenv(name)
+  end
+  package.loaded.session_names = nil
+  local plugin = require("session_names")
+  package.config, os.getenv = config, getenv
+  return plugin
+end
+local win = load_platform("\\")
+local sn = load_platform("/")
 
 -- 1. Default setup registers all 4 actions and binds cmd+n (verified with real Rex API)
 sn.setup()
@@ -83,7 +102,7 @@ do
     pending = sn.pending,
   }
 
-  local tmpdir = (os.getenv("TMPDIR") or "/tmp"):gsub("/+$", "")
+  local tmpdir = (os.getenv("TMPDIR") or os.getenv("TEMP") or "/tmp"):gsub("/+$", "")
   local block_suffix = "00000000-0000-7000-8000-000000000042"
   local fake_block = "block:" .. block_suffix
   local fake_session = "session:00000000-0000-7000-8000-000000000001"
@@ -102,8 +121,10 @@ do
 
   local function run_case(cfg)
     os.remove(marker_path)
-    sn.pending = tmpdir
-    sn.setup({ zoxide = false, dir_roots = {} })
+    local plugin = cfg.windows and win or sn
+    plugin.pending = tmpdir
+    plugin.setup({ zoxide = false, dir_roots = cfg.windows and { "~/src" } or {} })
+    local created
 
     local events = {}
     local queued = {}
@@ -118,7 +139,15 @@ do
         return spec
       end,
     }
-    mock_rex.exec = function(argv)
+    mock_rex.exec = function(argv, options)
+      if cfg.windows then
+        assert(argv[1] == "pwsh.exe")
+        local path = options.env.REX_DIRECTORY
+        if path == "C:/Users/tester/src" then
+          return { ok = true, stdout = "C:\\Users\\tester\\src\\my app\r\n" }
+        end
+        return { ok = true, stdout = path }
+      end
       assert(not (cfg.ctx and cfg.ctx.server), "remote creation must not run local commands")
       if argv[1] == "/bin/mkdir" then
         return { ok = true, stdout = "" }
@@ -152,6 +181,7 @@ do
     mock_rex.call = function(method, args)
       events[#events + 1] = method
       if method == "session.create" then
+        created = args
         return {
           session_id = fake_session,
           initial_windows = { { window_id = fake_window, block_ids = { fake_block } } },
@@ -211,7 +241,7 @@ do
       end,
     }
 
-    local res = sn.new_session(cfg.ctx or { client_id = fake_client, origin = "key" })
+    local res = plugin.new_session(cfg.ctx or { client_id = fake_client, origin = "key" })
     local pending_after_create = file_exists(marker_path)
     local name_res = nil
     if spawned and cfg.run_followup ~= false then
@@ -225,6 +255,7 @@ do
     os.remove(marker_path)
     return {
       res = res,
+      created = created,
       name_res = name_res,
       events = events,
       queued = queued,
@@ -244,6 +275,23 @@ do
   end
   local ok, err = pcall(run_case, { ctx = { origin = "api", server = "Windows" } })
   assert(not ok and tostring(err):find("remote session", 1, true), "remote API calls need an explicit error")
+
+  local project = run_case({
+    windows = true,
+    on_pick = function(opts)
+      assert(opts.items[2].title == "my app")
+      return opts.items[2].id
+    end,
+  })
+  assert(project.created.label == "my app")
+  assert(project.created.initial_windows[1].layout.options.cwd == "C:/Users/tester/src/my app")
+  assert(#project.writes == 0 and not project.pending_after)
+  local typed = run_case({ windows = true, pick_choice = { text = "D:\\code\\example" } })
+  assert(typed.created.label == "example" and typed.res.dir == "D:/code/example")
+  local later = run_case({ windows = true, pick_choice = "later" })
+  assert(later.pending_after and later.created.initial_windows[1].layout.options.command[1] == "pwsh.exe")
+  local cancelled = run_case({ windows = true, pick_reason = "cancelled" })
+  assert(not cancelled.pending_after and cancelled.created.initial_windows[1].layout.options == nil)
 
   -- 4a. new_session creates, marks pending, queues session.select, and returns BEFORE picking;
   --     name_new_session then waits for app attachment before opening ui.pick.
