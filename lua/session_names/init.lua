@@ -533,6 +533,16 @@ function M.name_new_session(_, args)
 end
 
 function M.new_session(ctx)
+  -- A remote session belongs to another server, but the startup command,
+  -- pending markers and detached naming CLI all use the local machine.
+  if ctx and ctx.server ~= nil then
+    if not ctx.client_id or (ctx.origin ~= "key" and ctx.origin ~= "palette") then
+      error("To create a remote session, use New Session in the Rex app.", 0)
+    end
+    rex.client.queue("session.new")
+    return
+  end
+
   local command = startup_command()
   local options = command and { command = command } or nil
   local session = call("session.create", {
@@ -678,7 +688,7 @@ function M.setup(options)
   rex.action({
     name = "new_named_session",
     title = "New Session…",
-    description = "Create a session and name it, or name it after the first directory you cd into.",
+    description = "Name a local session now or on first cd. Remote sessions use Rex’s New Session action.",
     category = "Session",
     keywords = "create session add name",
     run = M.new_session,

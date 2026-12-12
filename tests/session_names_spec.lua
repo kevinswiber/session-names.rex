@@ -119,6 +119,7 @@ do
       end,
     }
     mock_rex.exec = function(argv)
+      assert(not (cfg.ctx and cfg.ctx.server), "remote creation must not run local commands")
       if argv[1] == "/bin/mkdir" then
         return { ok = true, stdout = "" }
       end
@@ -234,6 +235,15 @@ do
       pending_after = pending_after,
     }
   end
+
+  for _, origin in ipairs({ "key", "palette" }) do
+    local remote = run_case({ ctx = { client_id = fake_client, origin = origin, server = "Windows" } })
+    assert(#remote.events == 1 and remote.events[1] == "client.queue:session.new")
+    assert(remote.queued[1].args == nil, "let the client choose the remote shell and session")
+    assert(not remote.pending_after_create and not remote.spawned and not remote.res)
+  end
+  local ok, err = pcall(run_case, { ctx = { origin = "api", server = "Windows" } })
+  assert(not ok and tostring(err):find("remote session", 1, true), "remote API calls need an explicit error")
 
   -- 4a. new_session creates, marks pending, queues session.select, and returns BEFORE picking;
   --     name_new_session then waits for app attachment before opening ui.pick.
