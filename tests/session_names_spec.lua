@@ -41,9 +41,11 @@ end
 
 -- Load both platform variants so the same cases run on Windows and Unix.
 local function load_platform(separator)
+  ---@type table, table
+  local mock_package, mock_os = package, os
   local config, getenv = package.config, os.getenv
-  package.config = separator .. config:sub(2)
-  os.getenv = function(name)
+  mock_package.config = separator .. config:sub(2)
+  mock_os.getenv = function(name)
     if name == "USERPROFILE" then
       return "C:\\Users\\tester"
     end
@@ -53,8 +55,9 @@ local function load_platform(separator)
     return getenv(name)
   end
   package.loaded.session_names = nil
-  local plugin = require("session_names")
-  package.config, os.getenv = config, getenv
+  local ok, plugin = pcall(require, "session_names")
+  mock_package.config, mock_os.getenv = config, getenv
+  assert(ok, plugin)
   return plugin
 end
 local win = load_platform("\\")
