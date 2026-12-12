@@ -78,6 +78,12 @@ return {
 }
 ```
 
+### Windows
+
+Install PowerShell 7 (`pwsh.exe` on PATH). For example, set `opts = { key = "ctrl+alt+n", dir_roots = { "~/src" } }` to list projects under your Windows user profile. You can also enter a path with either slash style.
+
+On Windows, **New Session…** asks first, then starts the terminal in the chosen directory. **Esc** keeps the generated name. **Name It Later** starts PowerShell 7 with a one-time directory change callback in that pane, so it needs no profile edits. The automatic launch picker still requires a separate shell hook. This plugin ships launch hooks for Bash, Zsh, and Fish.
+
 ## Actions
 
 | Action | Palette Title | Default Key | Description |
