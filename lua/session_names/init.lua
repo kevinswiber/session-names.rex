@@ -164,9 +164,9 @@ local function clear_pending(block_id)
   end
 end
 
-local function unique_label(base, except_id)
+local function unique_label(base, except_id, sessions)
   local taken = {}
-  for _, session in ipairs(call("session.list").sessions or {}) do
+  for _, session in ipairs(sessions or call("session.list").sessions or {}) do
     if session.session_id ~= except_id then
       taken[session.label] = true
     end
@@ -636,6 +636,127 @@ local function windows_session(ctx)
   return { session_id = session.session_id, label = label, dir = target.dir }
 end
 
+-- Rex forwards calls through the initiating app. Reattaching to the source
+-- returns this connection's ID, even when several apps share the session.
+-- Keep the first result only for the duration of this action.
+local function remote_connection(ctx, expected)
+  local ok, connection = pcall(function()
+    if not id_suffix(ctx.client_id, "client") or not id_suffix(ctx.session_id, "session") then
+      return
+    end
+    local me = assert(rex.client.inspect({})).client
+    if me.client_id ~= ctx.client_id or me.connection_state ~= "connected" or me.info.kind ~= "app" then
+      return
+    end
+    local server = rex.server(ctx.server)
+    local instance = assert(server.call("server.status")).instance_id
+    if type(instance) ~= "string" or instance == "" or (expected and instance ~= expected.instance_id) then
+      return
+    end
+    local source = assert(server.call("session.attach", { session_id = ctx.session_id }))
+    local id = source.client_id
+    if
+      not id_suffix(id, "client")
+      or source.view.session_id ~= ctx.session_id
+      or (expected and id ~= expected.client_id)
+    then
+      return
+    end
+    local inspected = assert(server.call("client.inspect", { client_id = id }))
+    local app = inspected.client
+    if
+      app.client_id ~= id
+      or app.connection_state ~= "connected"
+      or app.info.kind ~= "app"
+      or not me.info.platform
+      or app.info.platform ~= me.info.platform
+      or not client_has_session(app, ctx.session_id)
+    then
+      return
+    end
+    for _, action in ipairs(inspected.actions or {}) do
+      if action.kind == "client" and action.name == "session.select" then
+        return { host = server, client_id = id, instance_id = instance }
+      end
+    end
+  end)
+  if ok then
+    return connection
+  end
+end
+
+local function remote_session(ctx)
+  local initial = remote_connection(ctx)
+  if not initial then
+    rex.client.queue("session.new")
+    return
+  end
+
+  local answer, reason, detail = rex.ui.input({
+    title = "New Session on " .. ctx.server,
+    placeholder = "Session name (leave blank for the default)",
+    confirm = "Create Session",
+  })
+  if not answer then
+    if reason == "cancelled" then
+      return
+    end
+    if reason == "unsupported" then
+      rex.client.queue("session.new")
+      return
+    end
+    error("Could not ask for a remote session name: " .. (detail or reason or "no answer"), 0)
+  end
+  local name = trim(answer)
+  if name == "" then
+    rex.client.queue("session.new")
+    return
+  end
+  if looks_like_path(name) or name:find("\\", 1, true) or name:match("^%a:") then
+    error("Enter a session name. Remote directories are not supported.", 0)
+  end
+
+  local connection = remote_connection(ctx, initial)
+  if not connection then
+    error("Could not verify the connection to " .. ctx.server .. ". No session was created. Try again.", 0)
+  end
+  local host = connection.host
+  local listed, list = pcall(host.call, "session.list")
+  if not listed or not list then
+    error("Could not list sessions on " .. ctx.server .. ". No session was created. Try again.", 0)
+  end
+  local label = unique_label(name, nil, list.sessions or {})
+  local args = {
+    label = label,
+    initial_windows = { { layout = rex.layout.block({ flavor = "com.superlogical.terminal.shell" }) } },
+  }
+
+  -- Even a timeout may have created the session. Never queue another one.
+  local hint = "Look for “" .. label .. "” on " .. ctx.server .. " in the session sidebar."
+  local ok, session = pcall(host.call, "session.create", args)
+  if not ok or not session or not id_suffix(session.session_id, "session") then
+    error("Could not confirm creation. " .. hint, 0)
+  end
+  local window = session.initial_windows and session.initial_windows[1]
+  if not window or not id_suffix(window.window_id, "window") then
+    error("Session created but Rex did not return its first window. " .. hint, 0)
+  end
+  local current = remote_connection(ctx, initial)
+  if not current then
+    error("Session created but the app connection could not be verified. " .. hint, 0)
+  end
+  local selected, reply = pcall(current.host.call, "client.perform", {
+    client_id = initial.client_id,
+    action = "session.select",
+    args = { session_id = session.session_id, window_id = window.window_id },
+    timeout_ms = 4000,
+  })
+  if not selected or not reply or reply.performed_by ~= initial.client_id then
+    error("Session created but selection unconfirmed. " .. hint .. " Check Remote Control.", 0)
+  end
+  return { session_id = session.session_id, label = label }
+end
+
 function M.new_session(ctx)
   -- A remote session belongs to another server, but the startup command,
   -- pending markers and detached naming CLI all use the local machine.
@@ -643,8 +764,7 @@ function M.new_session(ctx)
     if not ctx.client_id or (ctx.origin ~= "key" and ctx.origin ~= "palette") then
       error("To create a remote session, use New Session in the Rex app.", 0)
     end
-    rex.client.queue("session.new")
-    return
+    return remote_session(ctx)
   end
 
   if windows then
@@ -795,7 +915,7 @@ function M.setup(options)
   rex.action({
     name = "new_named_session",
     title = "New Session…",
-    description = "Name a local session now or on first cd. Remote sessions use Rex’s New Session action.",
+    description = "Name a local session now or on first cd. Name remote sessions before creation.",
     category = "Session",
     keywords = "create session add name",
     run = M.new_session,

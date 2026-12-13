@@ -482,4 +482,194 @@ do
   sn.pending = saved.pending
 end
 
+-- Remote identity comes from the calling connection, even with identical app metadata.
+do
+  local saved = rex
+  local function id(kind, number)
+    return kind .. ":00000000-0000-7000-8000-" .. string.format("%012d", number)
+  end
+  local here, there, other = id("client", 1), id("client", 2), id("client", 3)
+  local source, target, window = id("session", 4), id("session", 5), id("window", 6)
+  local function run(fault, origin)
+    local caller = fault == "fresh" and other or there
+    local attaches, dispatched = 0, nil
+    local ctx = { server = "work", origin = origin or "key", client_id = here, session_id = source }
+    local prompts, queued, creates, performs = 0, 0, 0, 0
+    local function app(client_id)
+      return {
+        client_id = client_id,
+        connection_state = "connected",
+        info = { kind = "app", name = "Rex", label = "same", platform = "macos" },
+        session_ids = { source },
+      }
+    end
+    -- Both attached apps have identical metadata. Only an exact lookup is safe.
+    local clients = { [there] = app(there), [other] = app(other) }
+    local function remote(method, args)
+      if method == "server.status" then
+        return { instance_id = fault == "restart" and prompts > 0 and "new" or "instance" }
+      elseif method == "session.attach" then
+        assert(args.session_id == source)
+        attaches = attaches + 1
+        if fault == "no-attach" then
+          return nil, "unsupported"
+        end
+        local changed = (fault == "changed" and prompts > 0) or (fault == "late-change" and creates > 0)
+        return {
+          client_id = fault == "invalid" and "bad-id" or changed and other or caller,
+          view = { session_id = fault == "wrong-source" and target or source },
+        }
+      elseif method == "client.inspect" then
+        if fault == "missing" then
+          return nil, "not_found"
+        end
+        local client = clients[args.client_id]
+        if fault == "stale" then
+          client = clients[other]
+        elseif fault == "lost" or (fault == "late" and creates > 0) then
+          client.connection_state = "lost"
+        elseif fault == "proxy" then
+          client.info.kind = "cli"
+        elseif fault == "detached" then
+          client.session_ids = {}
+        end
+        local actions = { { name = "session.select", kind = "client" } }
+        return { client = client, actions = fault == "unsupported" and {} or actions }
+      elseif method == "session.list" then
+        if fault == "list-error" then
+          error("timeout")
+        elseif fault == "list-failed" then
+          return nil, "unavailable"
+        end
+        return { sessions = { { session_id = source, label = "work" } } }
+      elseif method == "session.create" then
+        creates = creates + 1
+        assert(args.label == "work-2")
+        local layout = args.initial_windows[1].layout
+        assert(layout.flavor == "com.superlogical.terminal.shell" and not layout.options)
+        if fault == "unknown" then
+          error("timeout")
+        end
+        return { session_id = target, initial_windows = fault == "partial" and {} or { { window_id = window } } }
+      elseif method == "client.perform" then
+        performs = performs + 1
+        dispatched = args.client_id
+        assert(args.client_id == caller and args.action == "session.select" and args.timeout_ms == 4000)
+        assert(args.args.session_id == target and args.args.window_id == window)
+        if fault == "refused" or fault == "timeout" then
+          return nil, fault
+        end
+        return { performed_by = fault == "mismatch" and other or caller }
+      end
+      error(method)
+    end
+    ---@type table
+    local mock = {
+      action = function(def)
+        registered_actions[def.name] = def
+      end,
+      bind = function(key, action)
+        registered_bindings[key] = action
+      end,
+      server = function(label)
+        assert(label == ctx.server)
+        return { call = remote }
+      end,
+      layout = {
+        block = function(spec)
+          return spec
+        end,
+      },
+      client = {
+        inspect = function()
+          return { client = app(fault == "wrong-local" and other or here) }
+        end,
+        queue = function(action, args)
+          assert(action == "session.new" and args == nil)
+          queued = queued + 1
+        end,
+      },
+      ui = {
+        input = function()
+          prompts = prompts + 1
+          if fault == "input-failed" then
+            return nil, "failed", "Prompt unavailable"
+          end
+          if fault == "cancelled" then
+            return nil, fault
+          end
+          return ({ blank = " ", path = "~/project", drive = "D:\\project" })[fault] or " work "
+        end,
+      },
+    }
+    _G.rex = mock
+    if fault ~= "fresh" then
+      sn.setup()
+    end
+    local action = origin == "palette" and "new_named_session" or registered_bindings["cmd+n"]
+    local ok, result = pcall(registered_actions[action].run, ctx)
+    _G.rex = saved
+    assert(performs == 0 or dispatched == caller, "selected a different connection")
+    return {
+      ok = ok,
+      result = result,
+      prompts = prompts,
+      queued = queued,
+      creates = creates,
+      performs = performs,
+      attaches = attaches,
+    }
+  end
+  for _, origin in ipairs({ "key", "palette" }) do
+    local r = run("success", origin)
+    assert(r.ok and r.result.session_id == target and r.result.label == "work-2")
+    assert(r.prompts == 1 and r.queued == 0 and r.creates == 1 and r.performs == 1 and r.attaches == 3)
+    -- Reuse the registered action after a reconnect without reloading the plugin.
+    local fresh = run("fresh", origin)
+    assert(fresh.ok and fresh.performs == 1 and fresh.attaches == 3)
+  end
+  for _, fault in ipairs({
+    "no-attach",
+    "wrong-source",
+    "invalid",
+    "proxy",
+    "wrong-local",
+    "missing",
+    "stale",
+    "lost",
+    "detached",
+    "unsupported",
+    "blank",
+  }) do
+    local r = run(fault)
+    assert(r.ok and r.queued == 1 and r.creates == 0 and r.performs == 0, fault)
+    assert(r.prompts == (fault == "blank" and 1 or 0), fault)
+  end
+  for _, fault in ipairs({ "changed", "restart", "list-error", "list-failed", "input-failed" }) do
+    local r = run(fault)
+    assert(not r.ok and r.prompts == 1 and r.queued == 0 and r.creates == 0 and r.performs == 0, fault)
+    local message = tostring(r.result)
+    if fault == "input-failed" then
+      assert(message:find("Prompt unavailable", 1, true))
+    else
+      assert(message:find("work", 1, true) and message:find("No session was created. Try again.", 1, true), fault)
+    end
+  end
+  for _, fault in ipairs({ "cancelled", "path", "drive" }) do
+    local r = run(fault)
+    assert(r.ok == (fault == "cancelled") and r.queued == 0 and r.creates == 0 and r.performs == 0)
+  end
+  for _, fault in ipairs({ "unknown", "partial", "late", "late-change", "refused", "timeout", "mismatch" }) do
+    local r = run(fault)
+    assert(not r.ok and tostring(r.result):find("work%-2") and tostring(r.result):find("sidebar"), fault)
+    assert(r.creates == 1 and r.queued == 0)
+    local dispatched = fault == "refused" or fault == "timeout" or fault == "mismatch"
+    assert(r.performs == (dispatched and 1 or 0), fault)
+    assert((tostring(r.result):find("Remote Control", 1, true) ~= nil) == dispatched, fault)
+    if fault == "late" or fault == "late-change" then
+      assert(tostring(r.result):find("connection", 1, true), fault)
+    end
+  end
+end
+
 io.stderr:write("PASS session-names.rex smoke tests (" .. _VERSION .. ")\n")

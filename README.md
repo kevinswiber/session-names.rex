@@ -6,7 +6,7 @@ A [Rex](https://www.superlogical.com/rex/docs) plugin that makes creating and sw
 - **Name It Later** — Pick *Name It Later* (or submit an empty prompt) to automatically name the session after the first directory its initial pane `cd`s into (ignoring `~`). Press `Esc` to keep Rex's generated name without auto-naming.
 - **Open Session at Launch** — When the Rex app opens and creates a fresh empty session, offer your existing sessions right away and close the empty session if you switch to another.
 
-When a remote pane has focus, **Cmd+N** and **New Session…** in the palette ask Rex to run its built-in `session.new` action. Rex handles the shell and session selection. The plugin skips the naming prompt and directory-based auto-naming for that session. Use **⌥⌘N** on Mac to choose a host explicitly. Calls to `new_named_session` with a remote context outside the key binding or palette return an error.
+With a remote pane focused, **Cmd+N** and **New Session…** [ask for a name on that host](#remote-sessions). Use **⌥⌘N** on Mac to choose a host explicitly.
 
 ## Requirements
 
@@ -14,7 +14,7 @@ When a remote pane has focus, **Cmd+N** and **New Session…** in the palette as
 - [clutch.rex](https://github.com/kevinswiber/clutch.rex) (or manual `require`/`dofile` in `init.lua`)
 - [`zoxide`](https://github.com/ajeetdsouza/zoxide) *(optional — offered first in the directory picker when installed)*
 
-Rex changes quickly, so this plugin tracks the latest Rex preview rather than a range of versions. Last tested with the Rex Mac app 1.0.1 (build 2352) and Rex server/CLI 1.0.2 (snapshot 3112, API revision 40) on 2026-12-09.
+Rex changes quickly, so this plugin tracks the latest Rex preview rather than a range of versions. Local naming was tested with the Rex Mac app 1.0.1 (build 2352) and Rex server/CLI 1.0.2 (snapshot 3112, API revision 40) on 2026-12-09. Remote naming from Mac to Ubuntu was tested with Rex for Mac 1.0.1 (build 2388) and Rex server 1.0.2 (snapshot 3210, API revision 41) on both hosts on 2026-12-13.
 
 ## Installation
 
@@ -78,6 +78,22 @@ return {
 }
 ```
 
+### Remote sessions
+
+With a remote pane focused, press **Cmd+N** or choose **New Session…**. Enter a name to create the session and open its first window. If the name is taken on that server, the plugin tries `-2`, `-3`, and so on. **Esc** cancels before creation. A blank answer asks Rex to create a native session.
+
+The desktop plugin runs locally. The remote Rex server starts its default shell in its default directory. **No plugin or shell hook is required on the remote host.** The prompt accepts names only. Directory suggestions, path resolution, and **Name It Later** would need remote history, filesystem access, or a remote first-directory-change signal. The plugin rejects path-like input and keeps local startup commands, history, and pending files on your computer.
+
+#### How Rex finds the right app
+
+No pairing or saved IDs are needed. Rex [forwards calls through the initiating app](https://www.superlogical.com/rex/docs/reference/api#clientaction). Each time you invoke the action, the plugin [reattaches to the focused session](https://www.superlogical.com/rex/docs/reference/api#sessionattach) to get that connection’s remote client ID. This works independently of device labels and how many apps have the session open.
+
+If the plugin cannot verify the connection before prompting, Rex handles **New Session** as usual. After you submit a name, the plugin checks the server instance and app connection again. If that check fails or Rex cannot list the host’s sessions, nothing is created. Try again to discover the current connection.
+
+**With Remote Control off, the named session can be created without opening.** On the tested Mac build, Rex still advertises `session.select` when Remote Control is off, so the plugin cannot detect this from the action list. Open the session from the host’s sidebar. For automatic selection via [client.perform](https://www.superlogical.com/rex/docs/reference/api#clientperform), enable **Settings → General → Client Info → Remote Control** on Mac.
+
+The plugin verifies the connection once more before opening the new window. If creation times out or selection fails, check the sidebar for the name before trying again. The plugin never retries creation automatically. Remote calls to `new_named_session` outside the key binding or palette return an error.
+
 ### Windows
 
 Install PowerShell 7 (`pwsh.exe` on PATH). For example, set `opts = { key = "ctrl+alt+n", dir_roots = { "~/src" } }` to list projects under your Windows user profile. You can also enter a path with either slash style.
@@ -88,7 +104,7 @@ On Windows, **New Session…** asks first, then starts the terminal in the chose
 
 | Action | Palette Title | Default Key | Description |
 | --- | --- | --- | --- |
-| `new_named_session` | **New Session…** | `cmd+n` | Name a local session now or on first `cd`. Remote panes use Rex’s native New Session action. |
+| `new_named_session` | **New Session…** | `cmd+n` | Name a local session now or on first `cd`. Name remote sessions before creation when the app connection can be verified. |
 | `name_new_session` | **Name New Session** | — | Opens the naming picker once a newly created session has loaded. |
 | `autoname_session` | **Name Session from Directory** | — | Called by shell hooks on directory change. |
 | `launch_session_picker` | **Open Session at Launch** | — | Called by shell hooks on a new shell's first prompt. |
