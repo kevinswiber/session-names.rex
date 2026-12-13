@@ -8,6 +8,7 @@ local M = {}
 
 local defaults = {
   key = "cmd+n", -- key for New Session…; false to bind nothing
+  remote_clients = {}, -- verified app connections by Rex server label
   dir_roots = {}, -- folders whose subfolders are offered as directories (e.g. { "~/projects" })
   zoxide = true, -- also offer zoxide's directories, most used first
   max_dirs = 1500, -- most directories to list (Rex allows 2,000 items)
@@ -164,9 +165,9 @@ local function clear_pending(block_id)
   end
 end
 
-local function unique_label(base, except_id)
+local function unique_label(base, except_id, sessions)
   local taken = {}
-  for _, session in ipairs(call("session.list").sessions or {}) do
+  for _, session in ipairs(sessions or call("session.list").sessions or {}) do
     if session.session_id ~= except_id then
       taken[session.label] = true
     end
@@ -636,6 +637,121 @@ local function windows_session(ctx)
   return { session_id = session.session_id, label = label, dir = target.dir }
 end
 
+-- A pairing is an explicit assertion by the user. Client metadata and
+-- attachment can invalidate a pairing, but cannot establish one.
+local function paired_host(ctx, pair)
+  local ok, host = pcall(function()
+    if
+      not id_suffix(ctx.client_id, "client")
+      or ctx.client_id ~= pair.local_id
+      or not id_suffix(pair.remote_id, "client")
+      or not id_suffix(ctx.session_id, "session")
+      or type(pair.instance_id) ~= "string"
+      or pair.instance_id == ""
+    then
+      return
+    end
+    local me = assert(rex.client.inspect({})).client
+    if me.client_id ~= ctx.client_id or me.connection_state ~= "connected" or me.info.kind ~= "app" then
+      return
+    end
+    local server = rex.server(ctx.server)
+    if assert(server.call("server.status")).instance_id ~= pair.instance_id then
+      return
+    end
+    local inspected = assert(server.call("client.inspect", { client_id = pair.remote_id }))
+    local app = inspected.client
+    if
+      app.client_id ~= pair.remote_id
+      or app.connection_state ~= "connected"
+      or app.info.kind ~= "app"
+      or not me.info.platform
+      or app.info.platform ~= me.info.platform
+      or not client_has_session(app, ctx.session_id)
+    then
+      return
+    end
+    for _, action in ipairs(inspected.actions or {}) do
+      if action.kind == "client" and action.name == "session.select" then
+        return server
+      end
+    end
+  end)
+  if ok then
+    return host
+  end
+end
+
+local function remote_session(ctx)
+  local pair = M.options.remote_clients[ctx.server]
+  if not pair or not paired_host(ctx, pair) then
+    rex.client.queue("session.new")
+    return
+  end
+
+  local answer, reason = rex.ui.input({
+    title = "New Session on " .. ctx.server,
+    placeholder = "Session name (leave blank for the default)",
+    confirm = "Create Session",
+  })
+  if not answer then
+    if reason == "cancelled" then
+      return
+    end
+    if reason == "unsupported" then
+      rex.client.queue("session.new")
+      return
+    end
+    error("Could not ask for a remote session name: " .. tostring(reason), 0)
+  end
+  local name = trim(answer)
+  if name == "" then
+    rex.client.queue("session.new")
+    return
+  end
+  if looks_like_path(name) or name:find("\\", 1, true) or name:match("^%a:") then
+    error("Enter a session name. Remote directories are not supported.", 0)
+  end
+
+  local host = paired_host(ctx, pair)
+  if not host then
+    rex.client.queue("session.new")
+    return
+  end
+  local list = host.call("session.list")
+  if not list then
+    rex.client.queue("session.new")
+    return
+  end
+  local label = unique_label(name, nil, list.sessions or {})
+  local args = {
+    label = label,
+    initial_windows = { { layout = rex.layout.block({ flavor = "com.superlogical.terminal.shell" }) } },
+  }
+
+  -- Even a timeout may have created the session. Never queue another one.
+  local hint = "Look for “" .. label .. "” on " .. ctx.server .. " in the session sidebar."
+  local ok, session = pcall(host.call, "session.create", args)
+  if not ok or not session or not id_suffix(session.session_id, "session") then
+    error("Could not confirm creation. " .. hint, 0)
+  end
+  local selected, reply = pcall(function()
+    local window = session.initial_windows[1]
+    assert(id_suffix(window.window_id, "window"))
+    local current = assert(paired_host(ctx, pair))
+    return current.call("client.perform", {
+      client_id = pair.remote_id,
+      action = "session.select",
+      args = { session_id = session.session_id, window_id = window.window_id },
+      timeout_ms = 4000,
+    })
+  end)
+  if not selected or not reply or reply.performed_by ~= pair.remote_id then
+    error("Session created but selection unconfirmed. " .. hint .. " Check Remote Control.", 0)
+  end
+  return { session_id = session.session_id, label = label }
+end
+
 function M.new_session(ctx)
   -- A remote session belongs to another server, but the startup command,
   -- pending markers and detached naming CLI all use the local machine.
@@ -643,8 +759,7 @@ function M.new_session(ctx)
     if not ctx.client_id or (ctx.origin ~= "key" and ctx.origin ~= "palette") then
       error("To create a remote session, use New Session in the Rex app.", 0)
     end
-    rex.client.queue("session.new")
-    return
+    return remote_session(ctx)
   end
 
   if windows then
@@ -795,7 +910,7 @@ function M.setup(options)
   rex.action({
     name = "new_named_session",
     title = "New Session…",
-    description = "Name a local session now or on first cd. Remote sessions use Rex’s New Session action.",
+    description = "Name a local session now or on first cd. Name sessions on paired remote hosts.",
     category = "Session",
     keywords = "create session add name",
     run = M.new_session,
