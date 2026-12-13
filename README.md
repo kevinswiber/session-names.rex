@@ -6,7 +6,7 @@ A [Rex](https://www.superlogical.com/rex/docs) plugin that makes creating and sw
 - **Name It Later** — Pick *Name It Later* (or submit an empty prompt) to automatically name the session after the first directory its initial pane `cd`s into (ignoring `~`). Press `Esc` to keep Rex's generated name without auto-naming.
 - **Open Session at Launch** — When the Rex app opens and creates a fresh empty session, offer your existing sessions right away and close the empty session if you switch to another.
 
-With a remote pane focused, **Cmd+N** and **New Session…** use Rex’s native session creation by default. [Pair your desktop app](#remote-sessions) to name new sessions on that host. Use **⌥⌘N** on Mac to choose a host explicitly.
+With a remote pane focused, **Cmd+N** and **New Session…** [ask for a name on that host](#remote-sessions). Use **⌥⌘N** on Mac to choose a host explicitly.
 
 ## Requirements
 
@@ -56,7 +56,6 @@ All options are optional; defaults are shown below:
 | Option | Default | Description |
 | --- | --- | --- |
 | `key` | `"cmd+n"` | Keybinding for **New Session…**. Set to `false` to bind nothing. |
-| `remote_clients` | `{}` | Verified app connections keyed by [Rex host label](#remote-sessions). |
 | `dir_roots` | `{}` | Directories whose immediate subfolders are offered in the picker (e.g. `{ "~/projects", "~/work" }`). |
 | `zoxide` | `true` | Include `zoxide query --list` directories first (most used first). |
 | `max_dirs` | `1500` | Maximum number of directories to show (Rex allows up to 2,000 items). |
@@ -81,39 +80,17 @@ return {
 
 ### Remote sessions
 
-With a paired remote pane focused, press **Cmd+N** or choose **New Session…**. Enter a name to create the session and open its first window. If the name is taken on that server, the plugin tries `-2`, `-3`, and so on. **Esc** cancels before creation. A blank answer asks Rex to create a native session.
+With a remote pane focused, press **Cmd+N** or choose **New Session…**. Enter a name to create the session and open its first window. If the name is taken on that server, the plugin tries `-2`, `-3`, and so on. **Esc** cancels before creation. A blank answer asks Rex to create a native session.
 
 The desktop plugin runs locally. The remote Rex server starts its default shell in its default directory. **No plugin or shell hook is required on the remote host.** The prompt accepts names only. Directory suggestions, path resolution, and **Name It Later** would need remote history, filesystem access, or a remote first-directory-change signal. The plugin rejects path-like input and keeps local startup commands, history, and pending files on your computer.
 
-#### Pair a desktop app
+#### How Rex finds the right app
 
-Rex gives the same app different client IDs on different servers. [Client labels can be shared](https://www.superlogical.com/rex/docs/reference/api#clientlist), and multiple devices can attach to the same session. The plugin trusts the pair you supply. **A wrong pairing can switch another app's session.** Leave the option empty if you cannot independently identify both connections.
+No pairing or saved IDs are needed. Rex [forwards calls through the initiating app](https://www.superlogical.com/rex/docs/reference/api#clientaction). Each time you invoke the action, the plugin [reattaches to the focused session](https://www.superlogical.com/rex/docs/reference/api#sessionattach) to get that connection’s remote client ID. This works independently of device labels and how many apps have the session open.
 
-1. From your local terminal, replace `work` with the saved Rex host label. Compare the app entries before and after connecting your desktop app to the host in a controlled setup where you know which device connected. Use full `client_id` values from the app entries. The CLI itself also appears in JSON output. On a Mac, you can cross-check the local peer PID against Rex in Activity Monitor.
+The plugin checks the server instance and app connection again after you enter a name and before opening the new window. If it cannot verify the connection before creation, Rex handles **New Session** without the supplied name. The next invocation discovers the current IDs afresh.
 
-   ```fish
-   rex client ls --json
-   rex -S work client ls --json
-   rex -S work whoami --json
-   ```
-
-2. Put the two verified app IDs and the **remote** `instance_id` from `whoami` in your private plugin options. Use the same host label as the focused pane. Keep these values out of shared configurations.
-
-   ```lua
-   remote_clients = {
-     ["work"] = {
-       local_id = "client:<local app UUID>",
-       remote_id = "client:<same app's UUID on work>",
-       instance_id = "<remote server instance UUID>",
-     },
-   },
-   ```
-
-3. Reload with `rex config reload`. Selection uses [client.perform](https://www.superlogical.com/rex/docs/reference/api#clientperform) and respects the app's **Remote Control** setting. On Mac, find it under **Settings → General → Client Info**. Leave the host unpaired if you prefer native creation.
-
-The plugin checks the exact IDs, connected state, platform, remote server instance, source attachment, and selection capability before prompting, after entering a name, and before selection. If verification fails before creation, Rex handles **New Session** without the supplied name. Verify the pair again when an ID changes. The plugin never substitutes a different client.
-
-If creation times out or selection fails, check the host's session list for the name before trying again. The server may have created the session even if the app declined selection or timed out. The plugin never retries creation automatically. Remote calls to `new_named_session` outside the key binding or palette return an error.
+Selection uses [client.perform](https://www.superlogical.com/rex/docs/reference/api#clientperform) and respects **Remote Control** (on Mac, **Settings → General → Client Info**). If creation times out or selection fails, check the host's session list for the name before trying again. The server may have created the session even if the app declined selection or timed out. The plugin never retries creation automatically. Remote calls to `new_named_session` outside the key binding or palette return an error.
 
 ### Windows
 
@@ -125,7 +102,7 @@ On Windows, **New Session…** asks first, then starts the terminal in the chose
 
 | Action | Palette Title | Default Key | Description |
 | --- | --- | --- | --- |
-| `new_named_session` | **New Session…** | `cmd+n` | Name a local session now or on first `cd`. Name paired remote sessions before creation. Other hosts use native creation. |
+| `new_named_session` | **New Session…** | `cmd+n` | Name a local session now or on first `cd`. Name remote sessions before creation when the app connection can be verified. |
 | `name_new_session` | **Name New Session** | — | Opens the naming picker once a newly created session has loaded. |
 | `autoname_session` | **Name Session from Directory** | — | Called by shell hooks on directory change. |
 | `launch_session_picker` | **Open Session at Launch** | — | Called by shell hooks on a new shell's first prompt. |
