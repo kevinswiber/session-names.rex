@@ -14,7 +14,7 @@ With a remote pane focused, **Cmd+N** and **New Session…** [ask for a name on 
 - [clutch.rex](https://github.com/kevinswiber/clutch.rex) (or manual `require`/`dofile` in `init.lua`)
 - [`zoxide`](https://github.com/ajeetdsouza/zoxide) *(optional — offered first in the directory picker when installed)*
 
-Rex changes quickly, so this plugin tracks the latest Rex preview rather than a range of versions. Local naming was tested with the Rex Mac app 1.0.1 (build 2352) and Rex server/CLI 1.0.2 (snapshot 3112, API revision 40) on 2026-12-09.
+Rex changes quickly, so this plugin tracks the latest Rex preview rather than a range of versions. Local naming was tested with the Rex Mac app 1.0.1 (build 2352) and Rex server/CLI 1.0.2 (snapshot 3112, API revision 40) on 2026-12-09. Remote naming from Mac to Ubuntu was tested with Rex for Mac 1.0.1 (build 2388) and Rex server 1.0.2 (snapshot 3210, API revision 41) on both hosts on 2026-12-13.
 
 ## Installation
 
@@ -88,9 +88,11 @@ The desktop plugin runs locally. The remote Rex server starts its default shell 
 
 No pairing or saved IDs are needed. Rex [forwards calls through the initiating app](https://www.superlogical.com/rex/docs/reference/api#clientaction). Each time you invoke the action, the plugin [reattaches to the focused session](https://www.superlogical.com/rex/docs/reference/api#sessionattach) to get that connection’s remote client ID. This works independently of device labels and how many apps have the session open.
 
-The plugin checks the server instance and app connection again after you enter a name and before opening the new window. If it cannot verify the connection before creation, Rex handles **New Session** without the supplied name. The next invocation discovers the current IDs afresh.
+If the plugin cannot verify the connection before prompting, Rex handles **New Session** as usual. After you submit a name, the plugin checks the server instance and app connection again. If that check fails or Rex cannot list the host’s sessions, nothing is created. Try again to discover the current connection.
 
-Selection uses [client.perform](https://www.superlogical.com/rex/docs/reference/api#clientperform) and respects **Remote Control** (on Mac, **Settings → General → Client Info**). If creation times out or selection fails, check the host's session list for the name before trying again. The server may have created the session even if the app declined selection or timed out. The plugin never retries creation automatically. Remote calls to `new_named_session` outside the key binding or palette return an error.
+**With Remote Control off, the named session can be created without opening.** On the tested Mac build, Rex still advertises `session.select` when Remote Control is off, so the plugin cannot detect this from the action list. Open the session from the host’s sidebar. For automatic selection via [client.perform](https://www.superlogical.com/rex/docs/reference/api#clientperform), enable **Settings → General → Client Info → Remote Control** on Mac.
+
+The plugin verifies the connection once more before opening the new window. If creation times out or selection fails, check the sidebar for the name before trying again. The plugin never retries creation automatically. Remote calls to `new_named_session` outside the key binding or palette return an error.
 
 ### Windows
 

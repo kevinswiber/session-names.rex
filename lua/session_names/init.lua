@@ -692,7 +692,7 @@ local function remote_session(ctx)
     return
   end
 
-  local answer, reason = rex.ui.input({
+  local answer, reason, detail = rex.ui.input({
     title = "New Session on " .. ctx.server,
     placeholder = "Session name (leave blank for the default)",
     confirm = "Create Session",
@@ -705,7 +705,7 @@ local function remote_session(ctx)
       rex.client.queue("session.new")
       return
     end
-    error("Could not ask for a remote session name: " .. tostring(reason), 0)
+    error("Could not ask for a remote session name: " .. (detail or reason or "no answer"), 0)
   end
   local name = trim(answer)
   if name == "" then
@@ -718,14 +718,12 @@ local function remote_session(ctx)
 
   local connection = remote_connection(ctx, initial)
   if not connection then
-    rex.client.queue("session.new")
-    return
+    error("Could not verify the connection to " .. ctx.server .. ". No session was created. Try again.", 0)
   end
   local host = connection.host
   local listed, list = pcall(host.call, "session.list")
   if not listed or not list then
-    rex.client.queue("session.new")
-    return
+    error("Could not list sessions on " .. ctx.server .. ". No session was created. Try again.", 0)
   end
   local label = unique_label(name, nil, list.sessions or {})
   local args = {
@@ -739,17 +737,20 @@ local function remote_session(ctx)
   if not ok or not session or not id_suffix(session.session_id, "session") then
     error("Could not confirm creation. " .. hint, 0)
   end
-  local selected, reply = pcall(function()
-    local window = session.initial_windows[1]
-    assert(id_suffix(window.window_id, "window"))
-    local current = assert(remote_connection(ctx, initial))
-    return current.host.call("client.perform", {
-      client_id = initial.client_id,
-      action = "session.select",
-      args = { session_id = session.session_id, window_id = window.window_id },
-      timeout_ms = 4000,
-    })
-  end)
+  local window = session.initial_windows and session.initial_windows[1]
+  if not window or not id_suffix(window.window_id, "window") then
+    error("Session created but Rex did not return its first window. " .. hint, 0)
+  end
+  local current = remote_connection(ctx, initial)
+  if not current then
+    error("Session created but the app connection could not be verified. " .. hint, 0)
+  end
+  local selected, reply = pcall(current.host.call, "client.perform", {
+    client_id = initial.client_id,
+    action = "session.select",
+    args = { session_id = session.session_id, window_id = window.window_id },
+    timeout_ms = 4000,
+  })
   if not selected or not reply or reply.performed_by ~= initial.client_id then
     error("Session created but selection unconfirmed. " .. hint .. " Check Remote Control.", 0)
   end

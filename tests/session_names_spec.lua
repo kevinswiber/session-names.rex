@@ -536,6 +536,11 @@ do
         local actions = { { name = "session.select", kind = "client" } }
         return { client = client, actions = fault == "unsupported" and {} or actions }
       elseif method == "session.list" then
+        if fault == "list-error" then
+          error("timeout")
+        elseif fault == "list-failed" then
+          return nil, "unavailable"
+        end
         return { sessions = { { session_id = source, label = "work" } } }
       elseif method == "session.create" then
         creates = creates + 1
@@ -587,6 +592,9 @@ do
       ui = {
         input = function()
           prompts = prompts + 1
+          if fault == "input-failed" then
+            return nil, "failed", "Prompt unavailable"
+          end
           if fault == "cancelled" then
             return nil, fault
           end
@@ -631,14 +639,21 @@ do
     "lost",
     "detached",
     "unsupported",
-    "changed",
-    "restart",
     "blank",
   }) do
     local r = run(fault)
     assert(r.ok and r.queued == 1 and r.creates == 0 and r.performs == 0, fault)
-    local after_prompt = fault == "changed" or fault == "restart" or fault == "blank"
-    assert(r.prompts == (after_prompt and 1 or 0), fault)
+    assert(r.prompts == (fault == "blank" and 1 or 0), fault)
+  end
+  for _, fault in ipairs({ "changed", "restart", "list-error", "list-failed", "input-failed" }) do
+    local r = run(fault)
+    assert(not r.ok and r.prompts == 1 and r.queued == 0 and r.creates == 0 and r.performs == 0, fault)
+    local message = tostring(r.result)
+    if fault == "input-failed" then
+      assert(message:find("Prompt unavailable", 1, true))
+    else
+      assert(message:find("work", 1, true) and message:find("No session was created. Try again.", 1, true), fault)
+    end
   end
   for _, fault in ipairs({ "cancelled", "path", "drive" }) do
     local r = run(fault)
@@ -650,6 +665,10 @@ do
     assert(r.creates == 1 and r.queued == 0)
     local dispatched = fault == "refused" or fault == "timeout" or fault == "mismatch"
     assert(r.performs == (dispatched and 1 or 0), fault)
+    assert((tostring(r.result):find("Remote Control", 1, true) ~= nil) == dispatched, fault)
+    if fault == "late" or fault == "late-change" then
+      assert(tostring(r.result):find("connection", 1, true), fault)
+    end
   end
 end
 
