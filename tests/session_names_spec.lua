@@ -482,6 +482,61 @@ do
   sn.pending = saved.pending
 end
 
+-- Listing directories is opt-in on the server and uses that server's settings.
+do
+  local saved = rex
+  local def, calls = nil, 0
+  ---@type table
+  local mock = {
+    action = function(action)
+      if action.name == "session_names_projects" then
+        def = action
+      end
+    end,
+    call = function(method)
+      assert(method == "server.status")
+      return { instance_id = "host" }
+    end,
+    exec = function(argv)
+      calls = calls + 1
+      if argv[1] == "/usr/bin/find" then
+        assert(argv[2] == "/home/tester/src")
+        return { ok = true, stdout = "/home/tester/src/zeta\n/home/tester/src/alpha\n/home/tester/src/third\n" }
+      end
+      assert(argv[1] == "/usr/bin/zoxide" and argv[2] == "query")
+      return { ok = true, stdout = "/home/tester/src/zeta\n/home/tester\n" }
+    end,
+  }
+  _G.rex = mock
+  local exists = sn.file_exists
+  -- Pin the provider's zoxide path independently of the test machine.
+  ---@diagnostic disable-next-line: duplicate-set-field
+  sn.file_exists = function(path)
+    return path == "/usr/bin/zoxide"
+  end
+  sn.setup({ key = false })
+  assert(not def, "do not expose project paths by default")
+  sn.setup({ key = false, share_projects = true, dir_roots = { "~/src" }, max_dirs = 2 })
+  assert(def and calls == 0, "do not look for projects during config load")
+  local result = def.run({ origin = "api", client_id = "app", session_id = "source" })
+  assert(
+    result.version == 1 and result.instance_id == "host" and result.client_id == "app" and result.session_id == "source"
+  )
+  assert(
+    calls == 2
+      and #result.dirs == 2
+      and result.dirs[1] == "/home/tester/src/zeta"
+      and result.dirs[2] == "/home/tester/src/alpha"
+  )
+  assert(not pcall(def.run, { server = "other", origin = "api" }), "never list desktop paths for a remote pane")
+  assert(not pcall(def.run, { origin = "palette" }), "only serve API requests")
+  sn.setup({ key = false })
+  assert(not pcall(def.run, { origin = "api" }), "a previous registration must respect an opt-out")
+  assert(calls == 2)
+  sn.file_exists = exists
+  _G.rex = saved
+end
+
 -- Remote identity comes from the calling connection, even with identical app metadata.
 do
   local saved = rex
@@ -490,7 +545,7 @@ do
   end
   local here, there, other = id("client", 1), id("client", 2), id("client", 3)
   local source, target, window = id("session", 4), id("session", 5), id("window", 6)
-  local function run(fault, origin)
+  local function run(fault, origin, projects)
     local caller = fault == "fresh" and other or there
     local attaches, dispatched = 0, nil
     local ctx = { server = "work", origin = origin or "key", client_id = here, session_id = source }
@@ -546,7 +601,12 @@ do
         creates = creates + 1
         assert(args.label == "work-2")
         local layout = args.initial_windows[1].layout
-        assert(layout.flavor == "com.superlogical.terminal.shell" and not layout.options)
+        assert(layout.flavor == "com.superlogical.terminal.shell")
+        if projects and projects.cwd then
+          assert(layout.options.cwd == projects.cwd and not layout.options.command and not layout.options.shell)
+        else
+          assert(not layout.options)
+        end
         if fault == "unknown" then
           error("timeout")
         end
@@ -590,7 +650,13 @@ do
         end,
       },
       ui = {
+        pick = function(opts)
+          prompts = prompts + 1
+          assert(projects and projects.pick and opts.allow_other)
+          return projects.pick(opts)
+        end,
         input = function()
+          assert(not projects or not projects.pick, "expected a directory picker")
           prompts = prompts + 1
           if fault == "input-failed" then
             return nil, "failed", "Prompt unavailable"
@@ -607,8 +673,23 @@ do
       sn.setup()
     end
     local action = origin == "palette" and "new_named_session" or registered_bindings["cmd+n"]
+    local old = package.loaded.clutch
+    local requests = 0
+    if projects then
+      package.loaded.clutch = {
+        remote_action = function(context, name, args)
+          requests = requests + 1
+          assert(context == ctx and name == "session_names_projects" and not args)
+          return projects.reply, projects.err
+        end,
+      }
+    end
     local ok, result = pcall(registered_actions[action].run, ctx)
+    package.loaded.clutch = old
     _G.rex = saved
+    if projects then
+      assert(requests == 1, "ask the selected host once")
+    end
     assert(performs == 0 or dispatched == caller, "selected a different connection")
     return {
       ok = ok,
@@ -619,6 +700,75 @@ do
       performs = performs,
       attaches = attaches,
     }
+  end
+  local function listing(dirs)
+    return { result = { version = 1, instance_id = "instance", client_id = there, session_id = source, dirs = dirs } }
+  end
+  for _, path in ipairs({ "/srv/a b/work", "D:/repos/work" }) do
+    local project = {
+      cwd = path,
+      reply = listing({ path }),
+      pick = function(opts)
+        for _, item in ipairs(opts.items) do
+          if item.title == "work" and item.subtitle == path then
+            return item.id
+          end
+        end
+        error("missing project")
+      end,
+    }
+    project.reply.client_actions = { { action = "session.new" } }
+    local r = run("success", "palette", project)
+    assert(
+      r.ok
+        and r.result.dir == path
+        and r.result.label == "work-2"
+        and r.creates == 1
+        and r.performs == 1
+        and r.queued == 0,
+      tostring(r.result)
+    )
+    for _, fault in ipairs({ "changed", "restart", "list-failed" }) do
+      r = run(fault, "key", project)
+      assert(not r.ok and r.creates == 0 and r.queued == 0, fault)
+    end
+    r = run("refused", "key", project)
+    assert(not r.ok and r.creates == 1 and r.performs == 1 and r.result:find("sidebar"), "no duplicate on refusal")
+  end
+  local function pick(choice, reason)
+    return run("success", "key", {
+      reply = listing({ "/srv/work" }),
+      pick = function()
+        return choice, reason
+      end,
+    })
+  end
+  local named = pick({ text = " work " })
+  assert(named.ok and named.result.dir == nil and named.creates == 1)
+  local cancelled = pick(nil, "cancelled")
+  assert(cancelled.ok and cancelled.creates == 0 and cancelled.queued == 0)
+  local default = pick("default")
+  assert(default.ok and default.queued == 1 and default.creates == 0)
+  local blank = pick({ text = " " })
+  assert(blank.ok and blank.queued == 1 and blank.creates == 0)
+  for _, choice in ipairs({ "unknown", { text = "/etc" }, { text = "D:/project" } }) do
+    local r = pick(choice)
+    assert(not r.ok and r.creates == 0 and r.queued == 0)
+  end
+  for _, unavailable in ipairs({
+    { err = "unknown action" },
+    { reply = {} },
+    { reply = listing({}) },
+    { reply = listing({ "relative", "/bad\nname", "/bad/..", "/bad/   " }) },
+  }) do
+    local r = run("success", "palette", unavailable)
+    assert(r.ok and r.creates == 1 and r.result.dir == nil, "fall back to name input")
+  end
+  for _, field in ipairs({ "version", "instance_id", "client_id", "session_id" }) do
+    local reply = listing({ "/srv/work" })
+    reply.result[field] = "different"
+    local r = run("success", "key", { reply = reply })
+    assert(r.ok and r.creates == 1 and not r.result.dir, "ignore an unrelated listing")
   end
   for _, origin in ipairs({ "key", "palette" }) do
     local r = run("success", origin)

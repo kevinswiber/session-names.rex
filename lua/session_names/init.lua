@@ -9,6 +9,7 @@ local M = {}
 local defaults = {
   key = "cmd+n", -- key for New Session…; false to bind nothing
   dir_roots = {}, -- folders whose subfolders are offered as directories (e.g. { "~/projects" })
+  share_projects = false, -- allow callers on this server to request its directory suggestions
   zoxide = true, -- also offer zoxide's directories, most used first
   max_dirs = 1500, -- most directories to list (Rex allows 2,000 items)
   launch_picker = true, -- offer existing sessions when the app opens
@@ -685,6 +686,92 @@ local function remote_connection(ctx, expected)
   end
 end
 
+-- The provider runs in the session host's config. Never enumerate this
+-- machine's history on behalf of a pane that belongs to a different host.
+local function list_projects(ctx)
+  if M.options.share_projects ~= true or ctx.server or ctx.origin ~= "api" then
+    error("Project sharing requires an API call on a server with share_projects enabled.", 0)
+  end
+  return {
+    version = 1,
+    instance_id = call("server.status").instance_id,
+    client_id = ctx.client_id,
+    session_id = ctx.session_id,
+    dirs = candidate_dirs(),
+  }
+end
+
+-- The remote plugin uses / separators on both platforms. Only a picker ID
+-- can choose a cwd. Keep the exact host path out of local path resolution.
+local function remote_projects(ctx, connection)
+  local clutch = package.loaded.clutch
+  if type(clutch) ~= "table" or type(clutch.remote_action) ~= "function" then
+    return
+  end
+  local reply = clutch.remote_action(ctx, "session_names_projects")
+  local result = reply and reply.result
+  if
+    type(result) ~= "table"
+    or result.version ~= 1
+    or result.instance_id ~= connection.instance_id
+    or result.client_id ~= connection.client_id
+    or result.session_id ~= ctx.session_id
+    or type(result.dirs) ~= "table"
+  then
+    return
+  end
+  local items, projects = {}, {}
+  for _, dir in ipairs(result.dirs) do
+    if #items >= math.min(M.options.max_dirs, 1999) then
+      break
+    end
+    if type(dir) == "string" and (dir:match("^/") or dir:match("^%a:/")) and not dir:find("%c") then
+      local title = trim(dir:match("([^/]+)$") or "")
+      if title ~= "" and title ~= "." and title ~= ".." then
+        local id = "dir_" .. (#items + 1)
+        projects[id] = { label = title, dir = dir }
+        items[#items + 1] = { id = id, title = title, subtitle = dir, icon = "folder" }
+      end
+    end
+  end
+  if #items > 0 then
+    table.insert(items, 1, { id = "default", title = "Use Server Defaults", icon = "terminal" })
+    return items, projects
+  end
+end
+
+local function ask_remote(ctx, connection)
+  local title = "New Session on " .. ctx.server
+  local items, projects = remote_projects(ctx, connection)
+  if not items or not projects then
+    local text, reason, detail = rex.ui.input({
+      title = title,
+      placeholder = "Session name (leave blank for the default)",
+      confirm = "Create Session",
+    })
+    return text and { label = text }, reason, detail
+  end
+  local choice, reason, detail = rex.ui.pick({
+    title = title,
+    placeholder = "Type a session name or choose a project",
+    items = items,
+    allow_other = true,
+  })
+  if choice == nil then
+    return nil, reason, detail
+  end
+  if choice == "default" then
+    return { label = "" }
+  end
+  if type(choice) == "table" and type(choice.text) == "string" then
+    return { label = choice.text }
+  end
+  if not projects[choice] then
+    error("Unknown project. No session was created.", 0)
+  end
+  return projects[choice]
+end
+
 local function remote_session(ctx)
   local initial = remote_connection(ctx)
   if not initial then
@@ -692,12 +779,8 @@ local function remote_session(ctx)
     return
   end
 
-  local answer, reason, detail = rex.ui.input({
-    title = "New Session on " .. ctx.server,
-    placeholder = "Session name (leave blank for the default)",
-    confirm = "Create Session",
-  })
-  if not answer then
+  local target, reason, detail = ask_remote(ctx, initial)
+  if not target then
     if reason == "cancelled" then
       return
     end
@@ -707,13 +790,13 @@ local function remote_session(ctx)
     end
     error("Could not ask for a remote session name: " .. (detail or reason or "no answer"), 0)
   end
-  local name = trim(answer)
+  local name, dir = trim(target.label), target.dir
   if name == "" then
     rex.client.queue("session.new")
     return
   end
-  if looks_like_path(name) or name:find("\\", 1, true) or name:match("^%a:") then
-    error("Enter a session name. Remote directories are not supported.", 0)
+  if not dir and (looks_like_path(name) or name:find("\\", 1, true) or name:match("^%a:")) then
+    error("Enter a session name. Typed remote paths are not supported.", 0)
   end
 
   local connection = remote_connection(ctx, initial)
@@ -728,7 +811,14 @@ local function remote_session(ctx)
   local label = unique_label(name, nil, list.sessions or {})
   local args = {
     label = label,
-    initial_windows = { { layout = rex.layout.block({ flavor = "com.superlogical.terminal.shell" }) } },
+    initial_windows = {
+      {
+        layout = rex.layout.block({
+          flavor = "com.superlogical.terminal.shell",
+          options = dir and { cwd = dir } or nil,
+        }),
+      },
+    },
   }
 
   -- Even a timeout may have created the session. Never queue another one.
@@ -754,7 +844,7 @@ local function remote_session(ctx)
   if not selected or not reply or reply.performed_by ~= initial.client_id then
     error("Session created but selection unconfirmed. " .. hint .. " Check Remote Control.", 0)
   end
-  return { session_id = session.session_id, label = label }
+  return { session_id = session.session_id, label = label, dir = dir }
 end
 
 function M.new_session(ctx)
@@ -911,6 +1001,14 @@ function M.setup(options)
   found_bins = {}
   for key, value in pairs(options or {}) do
     M.options[key] = value
+  end
+  if M.options.share_projects == true then
+    rex.action({
+      name = "session_names_projects",
+      title = "List Session Projects",
+      category = "Session",
+      run = list_projects,
+    })
   end
   rex.action({
     name = "new_named_session",
