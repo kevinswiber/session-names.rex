@@ -3,7 +3,7 @@
 A [Rex](https://www.superlogical.com/rex/docs) plugin that makes creating and switching named sessions effortless:
 
 - **New Session… (`Cmd+N`)** — Create a local session right away, then prompt for a session name, path, or directory from your `zoxide` history and any configured project directory roots.
-- **Name It Later** — Pick *Name It Later* (or submit an empty prompt) to automatically name the session after the first directory its initial pane `cd`s into (ignoring `~`). Press `Esc` to keep Rex's generated name without auto-naming.
+- **Name It Later** — Pick *Name It Later* (or submit an empty prompt for a local session) to automatically name the session after the first directory its initial pane `cd`s into (ignoring `~`). In the remote picker, `Esc` cancels before creation.
 - **Open Session at Launch** — When the Rex app opens and creates a fresh empty session, offer your existing sessions right away and close the empty session if you switch to another.
 
 With a remote pane focused, **Cmd+N** and **New Session…** [let you name a session or choose a project on that host](#remote-sessions). Use **⌥⌘N** on Mac to choose a host explicitly.
@@ -57,7 +57,7 @@ All options are optional; defaults are shown below:
 | --- | --- | --- |
 | `key` | `"cmd+n"` | Keybinding for **New Session…**. Set to `false` to bind nothing. |
 | `dir_roots` | `{}` | Directories whose immediate subfolders are offered in the picker (e.g. `{ "~/projects", "~/work" }`). |
-| `share_projects` | `false` | Let API callers request this server’s directory suggestions. See [remote projects](#remote-projects) before enabling it. |
+| `share_projects` | `false` | Share this host’s directory suggestions and offer naming on first `cd` on Unix. See [remote projects](#remote-projects) before enabling it. |
 | `zoxide` | `true` | Include `zoxide query --list` directories first (most used first). |
 | `max_dirs` | `1500` | Maximum number of directories to show (Rex allows up to 2,000 items). |
 | `launch_picker` | `true` | Offer existing sessions when the Rex app opens a fresh session. |
@@ -83,7 +83,7 @@ return {
 
 With a remote pane focused, press **Cmd+N** or choose **New Session…**. Enter a name to create the session and open its first window. If the name is taken on that server, the plugin tries `-2`, `-3`, and so on. **Esc** cancels before creation. A blank answer asks Rex to create a native session.
 
-**Naming alone needs no plugin or shell hook on the remote host.** Type a name to start the server’s default shell in its default directory. Typed paths and **Name It Later** are local features. The desktop plugin keeps its startup commands, local history and pending files on your computer.
+**Typing a name needs no plugin or shell hook on the remote host.** Type a name to start the server’s default shell in its default directory. Typed paths are supported only for local sessions. Each host keeps its own shell hooks and pending files.
 
 #### Remote projects
 
@@ -98,15 +98,23 @@ require("session_names").setup({
 })
 ```
 
-**Enable sharing only on a server where API callers may see these paths.** The server exposes the full paths returned by `session_names_projects`. With `zoxide = true` (the default), that includes the server account’s directory history, even outside `dir_roots`. The example disables history. No remote shell hook is needed.
+**Enable sharing only on a server where API callers may see these paths.** The server exposes the full paths returned by `session_names_projects`. With `zoxide = true` (the default), that includes the server account’s directory history, even outside `dir_roots`. The example disables history. Choosing a project works without a remote shell hook.
 
-With a pane on that host focused, open **New Session…**. The desktop asks for the list over the verified Rex connection using [`client.action`](https://www.superlogical.com/rex/docs/reference/api#clientaction). The server builds it on demand. The desktop checks the server instance, app connection and session before showing it. Choose a directory to use its last component as the name and start the remote shell there. You can also type a name, choose **Use Server Defaults**, or press **Esc** to cancel. If the server has no provider, sharing is off, or the list has no usable projects, you get the usual name prompt.
+With a pane on that host focused, open **New Session…**. The desktop asks for the list over the verified Rex connection using [`client.action`](https://www.superlogical.com/rex/docs/reference/api#clientaction). The server builds it on demand. The desktop checks the server instance, app connection and session before showing it. Choose a directory to use its last component as the name and start the remote shell there. You can also type a name, choose **Use Server Defaults**, or press **Esc** to cancel. If the server offers neither projects nor **Name It Later**, you get the usual name prompt.
+
+#### Name It Later on a remote host
+
+With `share_projects = true` on a Unix session host, [load the shell hook](#shell-hooks) in the host’s Bash, Fish or Zsh startup file. If Clutch manages the hook, approve or enable it on that host. The picker checks Clutch’s approval state. The hook must also load when the remote shell starts.
+
+Choose **Name It Later** to open a session with a generated name. The host marks its first pane. In that pane, `cd ~/src/example` names the session `example`, or `example-2` if the name is taken. A change to your home directory leaves naming pending. After the first qualifying change, the name stays put.
+
+**Use Server Defaults** and a blank remote name keep the generated name. Neither arms the shell hook. The choice to name later requires an updated plugin on both machines. It works even when the host offers no directories. To keep project paths private while using this feature, set `dir_roots = {}` and `zoxide = false` on the host.
 
 #### How Rex finds the right app
 
 No pairing or saved IDs are needed. Rex [forwards calls through the initiating app](https://www.superlogical.com/rex/docs/reference/api#clientaction). Each time you invoke the action, the plugin [reattaches to the focused session](https://www.superlogical.com/rex/docs/reference/api#sessionattach) to get that connection’s remote client ID. This works independently of device labels and how many apps have the session open.
 
-If the plugin cannot verify the connection before prompting, Rex handles **New Session** as usual. After you submit a name or choose a project, the plugin checks the server instance and app connection again. If that check fails or Rex cannot list the host’s sessions, nothing is created. Try again to discover the current connection.
+If the plugin cannot verify the connection before prompting, Rex handles **New Session** as usual. After you submit a name, choose a project or select **Name It Later**, the plugin checks the server instance and app connection again. If that check fails or Rex cannot list the host’s sessions, nothing is created. Try again to discover the current connection.
 
 **With Remote Control off, the named session can be created without opening.** On the tested Mac build, Rex still advertises `session.select` when Remote Control is off, so the plugin cannot detect this from the action list. Open the session from the host’s sidebar. For automatic selection via [client.perform](https://www.superlogical.com/rex/docs/reference/api#clientperform), enable **Settings → General → Client Info → Remote Control** on Mac.
 
@@ -122,8 +130,9 @@ On Windows, **New Session…** asks first, then starts the terminal in the chose
 
 | Action | Palette Title | Default Key | Description |
 | --- | --- | --- | --- |
-| `new_named_session` | **New Session…** | `cmd+n` | Name a local session now or on first `cd`. Name remote sessions or choose a shared project when the app connection can be verified. |
-| `session_names_projects` | **List Session Projects** | — | API only. Returns this server’s directory suggestions when `share_projects` is enabled. |
+| `new_named_session` | **New Session…** | `cmd+n` | Name a session now or on first `cd`, or choose a project on the session host. |
+| `session_names_projects` | **List Session Projects** | — | API only. Returns directories and support for naming on first `cd` when `share_projects` is enabled. |
+| `session_names_create_later` | **Create Session to Name Later** | — | API only. On a Unix host with sharing enabled, creates a session for the attached app and marks its first pane for naming. |
 | `name_new_session` | **Name New Session** | — | Opens the naming picker once a newly created session has loaded. |
 | `autoname_session` | **Name Session from Directory** | — | Called by shell hooks on directory change. |
 | `launch_session_picker` | **Open Session at Launch** | — | Called by shell hooks on a new shell's first prompt. |

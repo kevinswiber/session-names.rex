@@ -472,6 +472,94 @@ do
   assert(run_launch_case({ { "new" }, { "later" } }), "Name It Later from launch should arm auto-naming")
   sn.launched = saved_launched
 
+  -- The provider only marks a pane returned by its own create. The ordinary
+  -- hook consumes that marker once, for the matching pane and session.
+  do
+    local source = "session:00000000-0000-7000-8000-000000000010"
+    local caller = {
+      origin = "api",
+      client_id = fake_client,
+      session_id = source,
+      block_id = "block:00000000-0000-7000-8000-000000000011",
+    }
+    local expected = { client = fake_client, instance = "instance" }
+    local live, attached, created, renamed = true, true, 0, 0
+    local hooks = package.loaded["clutch.manage.shell"]
+    package.loaded["clutch.manage.shell"] = {
+      plugin_state = function()
+        return live, live and "approved" or "pending"
+      end,
+    }
+    mock_rex.call = function(method, args)
+      if method == "server.status" then
+        return { instance_id = "instance" }
+      elseif method == "client.inspect" then
+        assert(args.client_id == fake_client)
+        return {
+          client = {
+            client_id = fake_client,
+            info = { kind = "app" },
+            connection_state = "connected",
+            session_ids = attached and { source } or {},
+          },
+        }
+      elseif method == "session.create" then
+        created = created + 1
+        local layout = args.initial_windows[1].layout
+        assert(not args.label and not layout.options and layout.flavor == "com.superlogical.terminal.shell")
+        return {
+          session_id = fake_session,
+          initial_windows = { { window_id = fake_window, block_ids = { fake_block } } },
+        }
+      elseif method == "session.list" then
+        return { sessions = { { session_id = source, label = "work" } } }
+      elseif method == "session.set_label" then
+        renamed = renamed + 1
+        assert(args.session_id == fake_session and args.label == "work-2")
+        return {}
+      end
+      error(method)
+    end
+    mock_rex.layout = {
+      block = function(spec)
+        return spec
+      end,
+    }
+    mock_rex.exec = function(argv)
+      assert(argv[1] == "/bin/mkdir" and argv[3] == tmpdir)
+      return { ok = true }
+    end
+    sn.pending = tmpdir
+    local opts = { key = false, share_projects = true, zoxide = false }
+    win.setup(opts)
+    assert(not registered_actions.session_names_projects.run(caller).name_later)
+    assert(not registered_actions.session_names_create_later)
+    sn.setup(opts)
+    local create = registered_actions.session_names_create_later.run
+    local projects = registered_actions.session_names_projects.run
+    assert(projects(caller).name_later)
+    live = false
+    assert(not projects(caller).name_later and not pcall(create, caller, expected))
+    live = true
+    assert(not pcall(create, caller, { client = fake_client, instance = "restarted" }))
+    assert(not pcall(create, caller, { client = "different", instance = "instance" }))
+    attached = false
+    assert(not pcall(create, caller, expected))
+    attached = true
+    assert(created == 0 and not file_exists(marker_path))
+    local result = create(caller, expected)
+    assert(created == 1 and result.created.session_id == fake_session and file_exists(marker_path))
+    assert(not sn.autoname({}, { block = caller.block_id, dir = "/other" }))
+    assert(sn.autoname({}, { block = fake_block, dir = "/home/tester" }).waiting)
+    assert(renamed == 0 and file_exists(marker_path))
+    assert(sn.autoname({}, { block = fake_block, dir = "/home/tester/work" }).label == "work-2")
+    assert(not file_exists(marker_path) and renamed == 1)
+    assert(not sn.autoname({}, { block = fake_block, dir = "/other" }) and renamed == 1)
+    sn.setup({ key = false })
+    assert(not pcall(create, caller, expected) and created == 1)
+    package.loaded["clutch.manage.shell"] = hooks
+  end
+
   mock_rex.call = saved.call
   mock_rex.exec = saved.exec
   mock_rex.ui = saved.ui
@@ -592,6 +680,30 @@ do
         end
         local actions = { { name = "session.select", kind = "client" } }
         return { client = client, actions = fault == "unsupported" and {} or actions }
+      elseif method == "client.action" and args.action == "session_names_create_later" then
+        creates = creates + 1
+        assert(projects and projects.later and attaches == 2 and prompts == 1)
+        assert(args.session_id == source and args.block_id == ctx.block_id)
+        assert(args.args.client == caller and args.args.instance == "instance" and not args.client_id)
+        if fault == "unknown" then
+          error("timeout")
+        end
+        local created = { session_id = target, initial_windows = { { window_id = window } } }
+        if fault == "partial" then
+          created.initial_windows = {}
+        end
+        if fault == "same" then
+          created.session_id = source
+        end
+        return {
+          result = {
+            version = 1,
+            instance_id = "instance",
+            client_id = fault == "wrong-reply" and other or caller,
+            session_id = source,
+            created = created,
+          },
+        }
       elseif method == "client.action" then
         requests = requests + 1
         assert(lookups == 1 and attaches == 1 and prompts == 0, "use the verified host before prompting")
@@ -610,7 +722,12 @@ do
         elseif fault == "list-failed" then
           return nil, "unavailable"
         end
-        return { sessions = { { session_id = source, label = "work" } } }
+        return {
+          sessions = {
+            { session_id = source, label = "work" },
+            fault == "existing" and { session_id = target, label = "other" } or nil,
+          },
+        }
       elseif method == "session.create" then
         creates = creates + 1
         assert(args.label == "work-2")
@@ -705,6 +822,35 @@ do
   local function listing(dirs)
     return { result = { version = 1, instance_id = "instance", client_id = there, session_id = source, dirs = dirs } }
   end
+  local function later(fault, choice)
+    local reply = listing({})
+    reply.result.name_later = true
+    return run(fault, "key", {
+      later = true,
+      reply = reply,
+      pick = function(opts)
+        assert(#opts.items == 2 and opts.items[1].id == "default")
+        assert(opts.items[2].title == "Name It Later" and opts.items[2].id == "later")
+        return choice or "later"
+      end,
+    })
+  end
+  local deferred = later("success")
+  assert(
+    deferred.ok and deferred.creates == 1 and deferred.queued == 0 and deferred.performs == 1 and deferred.attaches == 3
+  )
+  assert(deferred.result.session_id == target and not deferred.result.label)
+  local native = later("success", "default")
+  assert(native.ok and native.queued == 1 and native.creates == 0)
+  for _, fault in ipairs({ "changed", "restart", "list-failed" }) do
+    local r = later(fault)
+    assert(not r.ok and r.creates == 0 and r.queued == 0 and r.performs == 0, fault)
+  end
+  for _, fault in ipairs({ "unknown", "wrong-reply", "partial", "same", "existing", "late-change", "refused" }) do
+    local r = later(fault)
+    assert(not r.ok and r.creates == 1 and r.queued == 0 and tostring(r.result):find("sidebar"), fault)
+    assert(r.performs == (fault == "refused" and 1 or 0), fault)
+  end
   for _, path in ipairs({ "/srv/a b/work", "D:/repos/work" }) do
     local project = {
       cwd = path,
@@ -752,7 +898,7 @@ do
   assert(default.ok and default.queued == 1 and default.creates == 0)
   local blank = pick({ text = " " })
   assert(blank.ok and blank.queued == 1 and blank.creates == 0)
-  for _, choice in ipairs({ "unknown", { text = "/etc" }, { text = "D:/project" } }) do
+  for _, choice in ipairs({ "unknown", "later", { text = "/etc" }, { text = "D:/project" } }) do
     local r = pick(choice)
     assert(not r.ok and r.creates == 0 and r.queued == 0)
   end
