@@ -9,6 +9,7 @@ local M = {}
 local defaults = {
   key = "cmd+n", -- key for New Session…; false to bind nothing
   dir_roots = {}, -- folders whose subfolders are offered as directories (e.g. { "~/projects" })
+  share_projects = false, -- offer this host’s directories and first-cd naming to remote sessions
   zoxide = true, -- also offer zoxide's directories, most used first
   max_dirs = 1500, -- most directories to list (Rex allows 2,000 items)
   launch_picker = true, -- offer existing sessions when the app opens
@@ -685,6 +686,171 @@ local function remote_connection(ctx, expected)
   end
 end
 
+-- The provider runs in the session host's config. Never enumerate this
+-- machine's history on behalf of a pane that belongs to a different host.
+local function provider_context(ctx)
+  if M.options.share_projects ~= true or ctx.server or ctx.origin ~= "api" then
+    error("Project sharing requires an API call on a server with share_projects enabled.", 0)
+  end
+  return {
+    version = 1,
+    instance_id = call("server.status").instance_id,
+    client_id = ctx.client_id,
+    session_id = ctx.session_id,
+  }
+end
+
+-- The inline PowerShell callback is specific to local Windows sessions.
+-- On Unix a manual installation can source the hook without Clutch.
+local function supports_later()
+  if windows then
+    return false
+  end
+  local ok, active = pcall(shell_hook_state)
+  return ok and active == true
+end
+
+local function list_projects(ctx)
+  local result = provider_context(ctx)
+  result.dirs = candidate_dirs()
+  result.name_later = supports_later()
+  return result
+end
+
+-- The server creates and marks its own first pane. Never accept the ID of
+-- a session or block to mark from the caller.
+local function create_later(ctx, args)
+  local result = provider_context(ctx)
+  if
+    not id_suffix(ctx.client_id, "client")
+    or not id_suffix(ctx.session_id, "session")
+    or args.client ~= ctx.client_id
+    or args.instance ~= result.instance_id
+    or not supports_later()
+  then
+    error("Name It Later is unavailable on this connection.", 0)
+  end
+  local app = call("client.inspect", { client_id = ctx.client_id }).client
+  if
+    app.client_id ~= ctx.client_id
+    or app.info.kind ~= "app"
+    or app.connection_state ~= "connected"
+    or not client_has_session(app, ctx.session_id)
+  then
+    error("Name It Later requires an attached app.", 0)
+  end
+  ensure_dir(M.pending)
+  local session = call("session.create", {
+    initial_windows = { { layout = rex.layout.block({ flavor = "com.superlogical.terminal.shell" }) } },
+  })
+  local window = session.initial_windows and session.initial_windows[1]
+  local block = window and window.block_ids and window.block_ids[1]
+  if
+    not id_suffix(session.session_id, "session")
+    or session.session_id == ctx.session_id
+    or not window
+    or not id_suffix(window.window_id, "window")
+    or not id_suffix(block, "block")
+    or block == ctx.block_id
+  then
+    error("Could not identify the new session's first pane.", 0)
+  end
+  mark_pending(block, session.session_id)
+  result.created = session
+  return result
+end
+
+-- Rex supplies the app's client ID on this host. Only consume the reply
+-- from the verified connection, and never replay client_actions.
+local function remote_result(ctx, connection, action, args)
+  local ok, reply = pcall(connection.host.call, "client.action", {
+    action = action,
+    args = args,
+    session_id = ctx.session_id,
+    block_id = ctx.block_id,
+  })
+  local result = ok and type(reply) == "table" and reply.result
+  if
+    type(result) ~= "table"
+    or result.version ~= 1
+    or result.instance_id ~= connection.instance_id
+    or result.client_id ~= connection.client_id
+    or result.session_id ~= ctx.session_id
+  then
+    return
+  end
+  return result
+end
+
+-- The remote plugin uses / separators on both platforms. Only a picker ID
+-- can choose a cwd. Keep the exact host path out of local path resolution.
+local function remote_projects(ctx, connection)
+  local result = remote_result(ctx, connection, "session_names_projects")
+  if not result or type(result.dirs) ~= "table" then
+    return
+  end
+  local items, projects = {}, {}
+  if result.name_later == true then
+    projects.later = { later = true }
+    items[1] = {
+      id = "later",
+      title = "Name It Later",
+      subtitle = "Use the first cd on " .. ctx.server .. " (requires shell hook)",
+      icon = "clock",
+    }
+  end
+  local limit = math.min(#items + M.options.max_dirs, 1999)
+  for _, dir in ipairs(result.dirs) do
+    if #items >= limit then
+      break
+    end
+    if type(dir) == "string" and (dir:match("^/") or dir:match("^%a:/")) and not dir:find("%c") then
+      local title = trim(dir:match("([^/]+)$") or "")
+      if title ~= "" and title ~= "." and title ~= ".." then
+        local id = "dir_" .. (#items + 1)
+        projects[id] = { label = title, dir = dir }
+        items[#items + 1] = { id = id, title = title, subtitle = dir, icon = "folder" }
+      end
+    end
+  end
+  if #items > 0 then
+    table.insert(items, 1, { id = "default", title = "Use Server Defaults", icon = "terminal" })
+    return items, projects
+  end
+end
+
+local function ask_remote(ctx, connection)
+  local title = "New Session on " .. ctx.server
+  local items, projects = remote_projects(ctx, connection)
+  if not items or not projects then
+    local text, reason, detail = rex.ui.input({
+      title = title,
+      placeholder = "Session name (leave blank for the default)",
+      confirm = "Create Session",
+    })
+    return text and { label = text }, reason, detail
+  end
+  local choice, reason, detail = rex.ui.pick({
+    title = title,
+    placeholder = "Type a session name or choose a project",
+    items = items,
+    allow_other = true,
+  })
+  if choice == nil then
+    return nil, reason, detail
+  end
+  if choice == "default" then
+    return { label = "" }
+  end
+  if type(choice) == "table" and type(choice.text) == "string" then
+    return { label = choice.text }
+  end
+  if not projects[choice] then
+    error("Unknown project. No session was created.", 0)
+  end
+  return projects[choice]
+end
+
 local function remote_session(ctx)
   local initial = remote_connection(ctx)
   if not initial then
@@ -692,12 +858,8 @@ local function remote_session(ctx)
     return
   end
 
-  local answer, reason, detail = rex.ui.input({
-    title = "New Session on " .. ctx.server,
-    placeholder = "Session name (leave blank for the default)",
-    confirm = "Create Session",
-  })
-  if not answer then
+  local target, reason, detail = ask_remote(ctx, initial)
+  if not target then
     if reason == "cancelled" then
       return
     end
@@ -707,13 +869,13 @@ local function remote_session(ctx)
     end
     error("Could not ask for a remote session name: " .. (detail or reason or "no answer"), 0)
   end
-  local name = trim(answer)
-  if name == "" then
+  local name, dir = trim(target.label or ""), target.dir
+  if not target.later and name == "" then
     rex.client.queue("session.new")
     return
   end
-  if looks_like_path(name) or name:find("\\", 1, true) or name:match("^%a:") then
-    error("Enter a session name. Remote directories are not supported.", 0)
+  if not target.later and not dir and (looks_like_path(name) or name:find("\\", 1, true) or name:match("^%a:")) then
+    error("Enter a session name. Typed remote paths are not supported.", 0)
   end
 
   local connection = remote_connection(ctx, initial)
@@ -725,20 +887,48 @@ local function remote_session(ctx)
   if not listed or not list then
     error("Could not list sessions on " .. ctx.server .. ". No session was created. Try again.", 0)
   end
-  local label = unique_label(name, nil, list.sessions or {})
-  local args = {
-    label = label,
-    initial_windows = { { layout = rex.layout.block({ flavor = "com.superlogical.terminal.shell" }) } },
-  }
-
   -- Even a timeout may have created the session. Never queue another one.
-  local hint = "Look for “" .. label .. "” on " .. ctx.server .. " in the session sidebar."
-  local ok, session = pcall(host.call, "session.create", args)
-  if not ok or not session or not id_suffix(session.session_id, "session") then
-    error("Could not confirm creation. " .. hint, 0)
+  local label, session
+  local hint = "Check the session sidebar on " .. ctx.server .. " before trying again."
+  if target.later then
+    local result = remote_result(ctx, connection, "session_names_create_later", {
+      client = initial.client_id,
+      instance = initial.instance_id,
+    })
+    session = result and result.created
+    if
+      type(session) ~= "table"
+      or not id_suffix(session.session_id, "session")
+      or session.session_id == ctx.session_id
+    then
+      error("Could not confirm creation with Name It Later. " .. hint, 0)
+    end
+    for _, existing in ipairs(list.sessions or {}) do
+      if existing.session_id == session.session_id then
+        error("Name It Later returned an existing session. " .. hint, 0)
+      end
+    end
+  else
+    label = unique_label(name, nil, list.sessions or {})
+    hint = "Look for “" .. label .. "” on " .. ctx.server .. " in the session sidebar."
+    local ok, created = pcall(host.call, "session.create", {
+      label = label,
+      initial_windows = {
+        {
+          layout = rex.layout.block({
+            flavor = "com.superlogical.terminal.shell",
+            options = dir and { cwd = dir } or nil,
+          }),
+        },
+      },
+    })
+    if not ok or not created or not id_suffix(created.session_id, "session") then
+      error("Could not confirm creation. " .. hint, 0)
+    end
+    session = created
   end
-  local window = session.initial_windows and session.initial_windows[1]
-  if not window or not id_suffix(window.window_id, "window") then
+  local window = type(session.initial_windows) == "table" and session.initial_windows[1]
+  if type(window) ~= "table" or not id_suffix(window.window_id, "window") then
     error("Session created but Rex did not return its first window. " .. hint, 0)
   end
   local current = remote_connection(ctx, initial)
@@ -754,7 +944,7 @@ local function remote_session(ctx)
   if not selected or not reply or reply.performed_by ~= initial.client_id then
     error("Session created but selection unconfirmed. " .. hint .. " Check Remote Control.", 0)
   end
-  return { session_id = session.session_id, label = label }
+  return { session_id = session.session_id, label = label, dir = dir }
 end
 
 function M.new_session(ctx)
@@ -912,10 +1102,27 @@ function M.setup(options)
   for key, value in pairs(options or {}) do
     M.options[key] = value
   end
+  if M.options.share_projects == true then
+    rex.action({
+      name = "session_names_projects",
+      title = "List Session Projects",
+      category = "Session",
+      run = list_projects,
+    })
+    if not windows then
+      rex.action({
+        name = "session_names_create_later",
+        title = "Create Session to Name Later",
+        category = "Session",
+        args = { client = "string", instance = "string" },
+        run = create_later,
+      })
+    end
+  end
   rex.action({
     name = "new_named_session",
     title = "New Session…",
-    description = "Name a local session now or on first cd. Name remote sessions before creation.",
+    description = "Name a session now or on first cd, or choose a project on the session host.",
     category = "Session",
     keywords = "create session add name",
     run = M.new_session,

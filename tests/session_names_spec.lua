@@ -472,6 +472,94 @@ do
   assert(run_launch_case({ { "new" }, { "later" } }), "Name It Later from launch should arm auto-naming")
   sn.launched = saved_launched
 
+  -- The provider only marks a pane returned by its own create. The ordinary
+  -- hook consumes that marker once, for the matching pane and session.
+  do
+    local source = "session:00000000-0000-7000-8000-000000000010"
+    local caller = {
+      origin = "api",
+      client_id = fake_client,
+      session_id = source,
+      block_id = "block:00000000-0000-7000-8000-000000000011",
+    }
+    local expected = { client = fake_client, instance = "instance" }
+    local live, attached, created, renamed = true, true, 0, 0
+    local hooks = package.loaded["clutch.manage.shell"]
+    package.loaded["clutch.manage.shell"] = {
+      plugin_state = function()
+        return live, live and "approved" or "pending"
+      end,
+    }
+    mock_rex.call = function(method, args)
+      if method == "server.status" then
+        return { instance_id = "instance" }
+      elseif method == "client.inspect" then
+        assert(args.client_id == fake_client)
+        return {
+          client = {
+            client_id = fake_client,
+            info = { kind = "app" },
+            connection_state = "connected",
+            session_ids = attached and { source } or {},
+          },
+        }
+      elseif method == "session.create" then
+        created = created + 1
+        local layout = args.initial_windows[1].layout
+        assert(not args.label and not layout.options and layout.flavor == "com.superlogical.terminal.shell")
+        return {
+          session_id = fake_session,
+          initial_windows = { { window_id = fake_window, block_ids = { fake_block } } },
+        }
+      elseif method == "session.list" then
+        return { sessions = { { session_id = source, label = "work" } } }
+      elseif method == "session.set_label" then
+        renamed = renamed + 1
+        assert(args.session_id == fake_session and args.label == "work-2")
+        return {}
+      end
+      error(method)
+    end
+    mock_rex.layout = {
+      block = function(spec)
+        return spec
+      end,
+    }
+    mock_rex.exec = function(argv)
+      assert(argv[1] == "/bin/mkdir" and argv[3] == tmpdir)
+      return { ok = true }
+    end
+    sn.pending = tmpdir
+    local opts = { key = false, share_projects = true, zoxide = false }
+    win.setup(opts)
+    assert(not registered_actions.session_names_projects.run(caller).name_later)
+    assert(not registered_actions.session_names_create_later)
+    sn.setup(opts)
+    local create = registered_actions.session_names_create_later.run
+    local projects = registered_actions.session_names_projects.run
+    assert(projects(caller).name_later)
+    live = false
+    assert(not projects(caller).name_later and not pcall(create, caller, expected))
+    live = true
+    assert(not pcall(create, caller, { client = fake_client, instance = "restarted" }))
+    assert(not pcall(create, caller, { client = "different", instance = "instance" }))
+    attached = false
+    assert(not pcall(create, caller, expected))
+    attached = true
+    assert(created == 0 and not file_exists(marker_path))
+    local result = create(caller, expected)
+    assert(created == 1 and result.created.session_id == fake_session and file_exists(marker_path))
+    assert(not sn.autoname({}, { block = caller.block_id, dir = "/other" }))
+    assert(sn.autoname({}, { block = fake_block, dir = "/home/tester" }).waiting)
+    assert(renamed == 0 and file_exists(marker_path))
+    assert(sn.autoname({}, { block = fake_block, dir = "/home/tester/work" }).label == "work-2")
+    assert(not file_exists(marker_path) and renamed == 1)
+    assert(not sn.autoname({}, { block = fake_block, dir = "/other" }) and renamed == 1)
+    sn.setup({ key = false })
+    assert(not pcall(create, caller, expected) and created == 1)
+    package.loaded["clutch.manage.shell"] = hooks
+  end
+
   mock_rex.call = saved.call
   mock_rex.exec = saved.exec
   mock_rex.ui = saved.ui
@@ -482,6 +570,61 @@ do
   sn.pending = saved.pending
 end
 
+-- Listing directories is opt-in on the server and uses that server's settings.
+do
+  local saved = rex
+  local def, calls = nil, 0
+  ---@type table
+  local mock = {
+    action = function(action)
+      if action.name == "session_names_projects" then
+        def = action
+      end
+    end,
+    call = function(method)
+      assert(method == "server.status")
+      return { instance_id = "host" }
+    end,
+    exec = function(argv)
+      calls = calls + 1
+      if argv[1] == "/usr/bin/find" then
+        assert(argv[2] == "/home/tester/src")
+        return { ok = true, stdout = "/home/tester/src/zeta\n/home/tester/src/alpha\n/home/tester/src/third\n" }
+      end
+      assert(argv[1] == "/usr/bin/zoxide" and argv[2] == "query")
+      return { ok = true, stdout = "/home/tester/src/zeta\n/home/tester\n" }
+    end,
+  }
+  _G.rex = mock
+  local exists = sn.file_exists
+  -- Pin the provider's zoxide path independently of the test machine.
+  ---@diagnostic disable-next-line: duplicate-set-field
+  sn.file_exists = function(path)
+    return path == "/usr/bin/zoxide"
+  end
+  sn.setup({ key = false })
+  assert(not def, "do not expose project paths by default")
+  sn.setup({ key = false, share_projects = true, dir_roots = { "~/src" }, max_dirs = 2 })
+  assert(def and calls == 0, "do not look for projects during config load")
+  local result = def.run({ origin = "api", client_id = "app", session_id = "source" })
+  assert(
+    result.version == 1 and result.instance_id == "host" and result.client_id == "app" and result.session_id == "source"
+  )
+  assert(
+    calls == 2
+      and #result.dirs == 2
+      and result.dirs[1] == "/home/tester/src/zeta"
+      and result.dirs[2] == "/home/tester/src/alpha"
+  )
+  assert(not pcall(def.run, { server = "other", origin = "api" }), "never list desktop paths for a remote pane")
+  assert(not pcall(def.run, { origin = "palette" }), "only serve API requests")
+  sn.setup({ key = false })
+  assert(not pcall(def.run, { origin = "api" }), "a previous registration must respect an opt-out")
+  assert(calls == 2)
+  sn.file_exists = exists
+  _G.rex = saved
+end
+
 -- Remote identity comes from the calling connection, even with identical app metadata.
 do
   local saved = rex
@@ -490,10 +633,12 @@ do
   end
   local here, there, other = id("client", 1), id("client", 2), id("client", 3)
   local source, target, window = id("session", 4), id("session", 5), id("window", 6)
-  local function run(fault, origin)
+  local function run(fault, origin, projects)
     local caller = fault == "fresh" and other or there
     local attaches, dispatched = 0, nil
-    local ctx = { server = "work", origin = origin or "key", client_id = here, session_id = source }
+    local ctx =
+      { server = "work", origin = origin or "key", client_id = here, session_id = source, block_id = id("block", 7) }
+    local lookups, requests = 0, 0
     local prompts, queued, creates, performs = 0, 0, 0, 0
     local function app(client_id)
       return {
@@ -535,18 +680,64 @@ do
         end
         local actions = { { name = "session.select", kind = "client" } }
         return { client = client, actions = fault == "unsupported" and {} or actions }
+      elseif method == "client.action" and args.action == "session_names_create_later" then
+        creates = creates + 1
+        assert(projects and projects.later and attaches == 2 and prompts == 1)
+        assert(args.session_id == source and args.block_id == ctx.block_id)
+        assert(args.args.client == caller and args.args.instance == "instance" and not args.client_id)
+        if fault == "unknown" then
+          error("timeout")
+        end
+        local created = { session_id = target, initial_windows = { { window_id = window } } }
+        if fault == "partial" then
+          created.initial_windows = {}
+        end
+        if fault == "same" then
+          created.session_id = source
+        end
+        return {
+          result = {
+            version = 1,
+            instance_id = "instance",
+            client_id = fault == "wrong-reply" and other or caller,
+            session_id = source,
+            created = created,
+          },
+        }
+      elseif method == "client.action" then
+        requests = requests + 1
+        assert(lookups == 1 and attaches == 1 and prompts == 0, "use the verified host before prompting")
+        assert(args.action == "session_names_projects" and args.session_id == source and args.block_id == ctx.block_id)
+        assert(not args.client_id and not args.origin and not args.server and not args.args)
+        if not projects then
+          return nil, "unknown action"
+        end
+        if projects.raises then
+          error("request timed out")
+        end
+        return projects.reply, projects.err
       elseif method == "session.list" then
         if fault == "list-error" then
           error("timeout")
         elseif fault == "list-failed" then
           return nil, "unavailable"
         end
-        return { sessions = { { session_id = source, label = "work" } } }
+        return {
+          sessions = {
+            { session_id = source, label = "work" },
+            fault == "existing" and { session_id = target, label = "other" } or nil,
+          },
+        }
       elseif method == "session.create" then
         creates = creates + 1
         assert(args.label == "work-2")
         local layout = args.initial_windows[1].layout
-        assert(layout.flavor == "com.superlogical.terminal.shell" and not layout.options)
+        assert(layout.flavor == "com.superlogical.terminal.shell")
+        if projects and projects.cwd then
+          assert(layout.options.cwd == projects.cwd and not layout.options.command and not layout.options.shell)
+        else
+          assert(not layout.options)
+        end
         if fault == "unknown" then
           error("timeout")
         end
@@ -573,6 +764,7 @@ do
       end,
       server = function(label)
         assert(label == ctx.server)
+        lookups = lookups + 1
         return { call = remote }
       end,
       layout = {
@@ -590,7 +782,13 @@ do
         end,
       },
       ui = {
+        pick = function(opts)
+          prompts = prompts + 1
+          assert(projects and projects.pick and opts.allow_other)
+          return projects.pick(opts)
+        end,
         input = function()
+          assert(not projects or not projects.pick, "expected a directory picker")
           prompts = prompts + 1
           if fault == "input-failed" then
             return nil, "failed", "Prompt unavailable"
@@ -609,6 +807,7 @@ do
     local action = origin == "palette" and "new_named_session" or registered_bindings["cmd+n"]
     local ok, result = pcall(registered_actions[action].run, ctx)
     _G.rex = saved
+    assert(requests == prompts, "only ask for projects once the connection is verified")
     assert(performs == 0 or dispatched == caller, "selected a different connection")
     return {
       ok = ok,
@@ -619,6 +818,106 @@ do
       performs = performs,
       attaches = attaches,
     }
+  end
+  local function listing(dirs)
+    return { result = { version = 1, instance_id = "instance", client_id = there, session_id = source, dirs = dirs } }
+  end
+  local function later(fault, choice)
+    local reply = listing({})
+    reply.result.name_later = true
+    return run(fault, "key", {
+      later = true,
+      reply = reply,
+      pick = function(opts)
+        assert(#opts.items == 2 and opts.items[1].id == "default")
+        assert(opts.items[2].title == "Name It Later" and opts.items[2].id == "later")
+        return choice or "later"
+      end,
+    })
+  end
+  local deferred = later("success")
+  assert(
+    deferred.ok and deferred.creates == 1 and deferred.queued == 0 and deferred.performs == 1 and deferred.attaches == 3
+  )
+  assert(deferred.result.session_id == target and not deferred.result.label)
+  local native = later("success", "default")
+  assert(native.ok and native.queued == 1 and native.creates == 0)
+  for _, fault in ipairs({ "changed", "restart", "list-failed" }) do
+    local r = later(fault)
+    assert(not r.ok and r.creates == 0 and r.queued == 0 and r.performs == 0, fault)
+  end
+  for _, fault in ipairs({ "unknown", "wrong-reply", "partial", "same", "existing", "late-change", "refused" }) do
+    local r = later(fault)
+    assert(not r.ok and r.creates == 1 and r.queued == 0 and tostring(r.result):find("sidebar"), fault)
+    assert(r.performs == (fault == "refused" and 1 or 0), fault)
+  end
+  for _, path in ipairs({ "/srv/a b/work", "D:/repos/work" }) do
+    local project = {
+      cwd = path,
+      reply = listing({ path }),
+      pick = function(opts)
+        for _, item in ipairs(opts.items) do
+          if item.title == "work" and item.subtitle == path then
+            return item.id
+          end
+        end
+        error("missing project")
+      end,
+    }
+    project.reply.client_actions = { { action = "session.new" } }
+    local r = run("success", "palette", project)
+    assert(
+      r.ok
+        and r.result.dir == path
+        and r.result.label == "work-2"
+        and r.creates == 1
+        and r.performs == 1
+        and r.queued == 0,
+      tostring(r.result)
+    )
+    for _, fault in ipairs({ "changed", "restart", "list-failed" }) do
+      r = run(fault, "key", project)
+      assert(not r.ok and r.creates == 0 and r.queued == 0, fault)
+    end
+    r = run("refused", "key", project)
+    assert(not r.ok and r.creates == 1 and r.performs == 1 and r.result:find("sidebar"), "no duplicate on refusal")
+  end
+  local function pick(choice, reason)
+    return run("success", "key", {
+      reply = listing({ "/srv/work" }),
+      pick = function()
+        return choice, reason
+      end,
+    })
+  end
+  local named = pick({ text = " work " })
+  assert(named.ok and named.result.dir == nil and named.creates == 1)
+  local cancelled = pick(nil, "cancelled")
+  assert(cancelled.ok and cancelled.creates == 0 and cancelled.queued == 0)
+  local default = pick("default")
+  assert(default.ok and default.queued == 1 and default.creates == 0)
+  local blank = pick({ text = " " })
+  assert(blank.ok and blank.queued == 1 and blank.creates == 0)
+  for _, choice in ipairs({ "unknown", "later", { text = "/etc" }, { text = "D:/project" } }) do
+    local r = pick(choice)
+    assert(not r.ok and r.creates == 0 and r.queued == 0)
+  end
+  for _, unavailable in ipairs({
+    { err = "unknown action" },
+    { raises = true },
+    { reply = true },
+    { reply = {} },
+    { reply = listing({}) },
+    { reply = listing({ "relative", "/bad\nname", "/bad/..", "/bad/   " }) },
+  }) do
+    local r = run("success", "palette", unavailable)
+    assert(r.ok and r.creates == 1 and r.result.dir == nil, "fall back to name input")
+  end
+  for _, field in ipairs({ "version", "instance_id", "client_id", "session_id" }) do
+    local reply = listing({ "/srv/work" })
+    reply.result[field] = "different"
+    local r = run("success", "key", { reply = reply })
+    assert(r.ok and r.creates == 1 and not r.result.dir, "ignore an unrelated listing")
   end
   for _, origin in ipairs({ "key", "palette" }) do
     local r = run("success", origin)
