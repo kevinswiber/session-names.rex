@@ -704,12 +704,14 @@ end
 -- The remote plugin uses / separators on both platforms. Only a picker ID
 -- can choose a cwd. Keep the exact host path out of local path resolution.
 local function remote_projects(ctx, connection)
-  local clutch = package.loaded.clutch
-  if type(clutch) ~= "table" or type(clutch.remote_action) ~= "function" then
-    return
-  end
-  local reply = clutch.remote_action(ctx, "session_names_projects")
-  local result = reply and reply.result
+  -- Use the verified connection. Rex supplies the app's client ID on
+  -- this host. Only the result is data for the picker, never client_actions.
+  local ok, reply = pcall(connection.host.call, "client.action", {
+    action = "session_names_projects",
+    session_id = ctx.session_id,
+    block_id = ctx.block_id,
+  })
+  local result = ok and type(reply) == "table" and reply.result
   if
     type(result) ~= "table"
     or result.version ~= 1

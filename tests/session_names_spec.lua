@@ -548,7 +548,9 @@ do
   local function run(fault, origin, projects)
     local caller = fault == "fresh" and other or there
     local attaches, dispatched = 0, nil
-    local ctx = { server = "work", origin = origin or "key", client_id = here, session_id = source }
+    local ctx =
+      { server = "work", origin = origin or "key", client_id = here, session_id = source, block_id = id("block", 7) }
+    local lookups, requests = 0, 0
     local prompts, queued, creates, performs = 0, 0, 0, 0
     local function app(client_id)
       return {
@@ -590,6 +592,18 @@ do
         end
         local actions = { { name = "session.select", kind = "client" } }
         return { client = client, actions = fault == "unsupported" and {} or actions }
+      elseif method == "client.action" then
+        requests = requests + 1
+        assert(lookups == 1 and attaches == 1 and prompts == 0, "use the verified host before prompting")
+        assert(args.action == "session_names_projects" and args.session_id == source and args.block_id == ctx.block_id)
+        assert(not args.client_id and not args.origin and not args.server and not args.args)
+        if not projects then
+          return nil, "unknown action"
+        end
+        if projects.raises then
+          error("request timed out")
+        end
+        return projects.reply, projects.err
       elseif method == "session.list" then
         if fault == "list-error" then
           error("timeout")
@@ -633,6 +647,7 @@ do
       end,
       server = function(label)
         assert(label == ctx.server)
+        lookups = lookups + 1
         return { call = remote }
       end,
       layout = {
@@ -673,23 +688,9 @@ do
       sn.setup()
     end
     local action = origin == "palette" and "new_named_session" or registered_bindings["cmd+n"]
-    local old = package.loaded.clutch
-    local requests = 0
-    if projects then
-      package.loaded.clutch = {
-        remote_action = function(context, name, args)
-          requests = requests + 1
-          assert(context == ctx and name == "session_names_projects" and not args)
-          return projects.reply, projects.err
-        end,
-      }
-    end
     local ok, result = pcall(registered_actions[action].run, ctx)
-    package.loaded.clutch = old
     _G.rex = saved
-    if projects then
-      assert(requests == 1, "ask the selected host once")
-    end
+    assert(requests == prompts, "only ask for projects once the connection is verified")
     assert(performs == 0 or dispatched == caller, "selected a different connection")
     return {
       ok = ok,
@@ -757,6 +758,8 @@ do
   end
   for _, unavailable in ipairs({
     { err = "unknown action" },
+    { raises = true },
+    { reply = true },
     { reply = {} },
     { reply = listing({}) },
     { reply = listing({ "relative", "/bad\nname", "/bad/..", "/bad/   " }) },

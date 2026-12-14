@@ -87,25 +87,20 @@ With a remote pane focused, press **Cmd+N** or choose **New Session…**. Enter 
 
 #### Remote projects
 
-To offer project directories, load this plugin on the desktop through a version of [clutch.rex with `remote_action`](https://github.com/kevinswiber/clutch.rex/pull/37). Install this plugin on the session host too. For example, use this spec in the **remote server’s** Clutch config to offer just the subdirectories of `~/src` (excluding hidden directories).
+Install `session-names.rex` on both the desktop and the session host. Either installation method works on each machine. Only the **session host** needs to enable sharing. For a manual install, use this in the server’s Rex config after setting `package.path`. With Clutch, put the same options in the server’s plugin spec under `opts`.
 
 ```lua
-return {
-  {
-    "kevinswiber/session-names.rex",
-    opts = {
-      key = false,
-      share_projects = true,
-      dir_roots = { "~/src" },
-      zoxide = false,
-    },
-  },
-}
+require("session_names").setup({
+  key = false,
+  share_projects = true,
+  dir_roots = { "~/src" },
+  zoxide = false,
+})
 ```
 
 **Enable sharing only on a server where API callers may see these paths.** The server exposes the full paths returned by `session_names_projects`. With `zoxide = true` (the default), that includes the server account’s directory history, even outside `dir_roots`. The example disables history. No remote shell hook is needed.
 
-With a pane on that host focused, open **New Session…**. The server builds the list on demand. The desktop checks the server instance, app connection and session before showing it. Choose a directory to use its last component as the name and start the remote shell there. You can also type a name, choose **Use Server Defaults**, or press **Esc** to cancel. If the helper is missing or the server returns no usable projects, you get the usual name prompt.
+With a pane on that host focused, open **New Session…**. The desktop asks for the list over the verified Rex connection using [`client.action`](https://www.superlogical.com/rex/docs/reference/api#clientaction). The server builds it on demand. The desktop checks the server instance, app connection and session before showing it. Choose a directory to use its last component as the name and start the remote shell there. You can also type a name, choose **Use Server Defaults**, or press **Esc** to cancel. If the server has no provider, sharing is off, or the list has no usable projects, you get the usual name prompt.
 
 #### How Rex finds the right app
 
