@@ -11,7 +11,7 @@ With a remote pane focused, **Cmd+N** and **New Session…** [let you name a ses
 ## Requirements
 
 - [Rex](https://www.superlogical.com/rex/docs)
-- [clutch.rex](https://github.com/kevinswiber/clutch.rex) (or manual `require`/`dofile` in `init.lua`)
+- [clutch.rex](https://github.com/kevinswiber/clutch.rex) (or a [`require` in `init.lua`](#without-a-plugin-manager))
 - [`zoxide`](https://github.com/ajeetdsouza/zoxide) *(optional — offered first in the directory picker when installed)*
 
 Rex changes quickly, so this plugin tracks the latest Rex preview rather than a range of versions. Local naming was tested with the Rex Mac app 1.0.1 (build 2352) and Rex server/CLI 1.0.2 (snapshot 3112, API revision 40) on 2026-12-09. Remote naming from Mac to Ubuntu was tested with Rex for Mac 1.0.1 (build 2388) and Rex server 1.0.2 (snapshot 3210, API revision 41) on both hosts on 2026-12-13.
@@ -48,6 +48,8 @@ require("session_names").setup({
   dir_roots = { "~/projects" },
 })
 ```
+
+Load it with `require`, not `dofile`, and do the same for any file of your own that calls `setup()`. After a reload, Rex apps fetch the new keys only when the config's hash changed. In Rex 1.0.1 the hash covers `init.lua` and what `require` loads, but not what `dofile` loads. So if you edit a `dofile`d file and run `rex config reload`, the server has the new keys and the app keeps the old ones. The Rex 1.1 previews fix this.
 
 ## Configuration
 
